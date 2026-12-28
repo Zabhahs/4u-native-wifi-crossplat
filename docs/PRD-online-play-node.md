@@ -167,3 +167,46 @@ hunt with the owner on the port. Setup on the 3DS is done once and takes under 1
 - https://github.com/kinnay/NintendoClients/wiki/Pia-Overview
 - https://matthewl246.github.io/pretendo-docker/setup/connecting/3ds/
 - https://forum.pretendo.network/t/gathering-hall-instability-monster-hunter-4-generations-monster-hunter-4-ultimate/29521
+
+## 12. Corrections from the findings document (2026-12-28)
+
+Source: `docs/online-play-findings.md` on branch `claude/hopeful-wright-gm9cb0` (draft pull
+request 1), section 5, items k1 to k14. Where this section and an earlier one disagree, this
+section wins. Nothing here was run with the game, a server or a console.
+
+- **Base branch (k10).** Build on `claude/hopeful-wright-gm9cb0`. It already has real sockets
+  (`--internet`), the login calls in `frd:u`, secure web requests in both apps and a settings
+  switch. Section 3's "Internet mode is off" is out of date. P1 is done, most of P2 is done.
+  P3 is dropped: the game never calls `ssl:C`, and never sends commands 2C/2D.
+- **Identity (k1).** That branch refuses to log in without console files and a typed account.
+  It only checks their format. Change: the port makes synthetic files, an account ID and a
+  password on first use and sends the password in its first login, and the node stores it.
+  No console dump.
+- **Certificates (k2).** Both apps verify the node's certificate, so a bare IP or self-signed
+  node is refused. Change: each node's certificate fingerprint travels with its signed list
+  entry and the apps pin it. No "verification off" switch.
+- **Node address in the port (k3).** The node list and typed address must set both the login
+  address and the address-check host.
+- **Pretendo and the port (k4).** Pretendo does not support recompiled clients and may ban,
+  including the console whose identity is presented. The port is not pointed at Pretendo's
+  live service. This also rules out option B.
+- **Address check (k5).** The node hosts it on one IP and accepts weaker router detection.
+  Nothing points at Pretendo. Replaces the risk-table row that said otherwise.
+- **Node size (k6, k7).** Pretendo's MH4U server needs PostgreSQL and two helper services, and
+  a 3DS needs a friends server with account creation. N4 and N5 become explicit work: replace
+  the storage with a local file, replace the two helper clients, and add a small friends
+  server (login, register, create account, the rest stubbed).
+- **Homebrew (k8, k9).** The patcher has the server address compiled in, 37 characters at
+  most, and its patches apply to the whole console. Changes: the homebrew rewrites the patch
+  when a node is picked and reboots; H2's "MH4U only" limit is dropped; node addresses are
+  capped at 37 characters. The Caravan account uses a slot that leaves an existing Pretendo
+  account alone (unverified).
+- **Milestones (k11).** M0: build the branch for Windows, then trace with synthetic identity
+  files and a stub login server. M1: run Pretendo's open-source stack locally, or a stub of
+  its helper services.
+- **Direct play between players (k12).** Inferred from the server source, never captured.
+  Confirm at M1.
+- **Same Wi-Fi (k13).** The node answers with the address that matches the client's network.
+- **Added requirements (k14).** Everyone on game update 1.3.0; region mix to be tested;
+  passworded halls may not work; port-only cheats are off during online play; back up the
+  save before first online play.
