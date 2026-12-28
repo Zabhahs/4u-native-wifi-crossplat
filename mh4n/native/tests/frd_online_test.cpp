@@ -458,6 +458,66 @@ TEST_CASE("frd:u --internet: a login that fails signals the event and says why")
     fails({503, "busy"}, 999);
 }
 
+TEST_CASE("frd:u --internet: after a failure, a new Login is a success and so is the next request") {
+    Folder folder;
+    folder.WriteIdentity();
+    FakeServer server;
+    server.answer = {0, ""};
+    server.release = true;
+    g_server = &server;
+    Run(folder, [&](Guest& g) {
+        const Handle event = g.NewEvent(), login = g.NewEvent();
+        g.RequestLogin(event);
+        REQUIRE(g.WaitForHost(event));
+        CHECK(IsError(g.Call({0x00230000}, 2)[1]));
+
+        CHECK(g.Call({0x00030002, ipc::CopyHandleDesc(1), login}, 2)[1] == kResultSuccess);
+        CHECK(g.Wait(login, 600000000) == kResultSuccess);
+        CHECK(g.Call({0x00230000}, 2)[1] == kResultSuccess);
+
+        server.answer = {200, kSuccess};
+        g.RequestLogin(event);
+        REQUIRE(g.WaitForHost(event));
+        CHECK(g.Call({0x00230000}, 2)[1] == kResultSuccess);
+        CHECK(g.CallStatic({0x00290000}, 0x138)[0] == 1);
+    });
+}
+
+TEST_CASE("frd:u --internet: only the newest request's answer counts, and the one it replaces ends") {
+    Folder folder;
+    folder.WriteIdentity();
+    for (const bool same_event : {false, true}) {
+        // (shared with the transport's thread, which nothing waits for once its request is replaced)
+        static FakeServer servers[2][2];
+        FakeServer &old = servers[same_event][0], &newer = servers[same_event][1];
+        old.answer = {0, ""};
+        newer.answer = {200, kSuccess};
+        Run(folder, [&](Guest& g) {
+            const auto request = [&g](FakeServer& server, Handle event) {
+                g_server = &server;
+                g.RequestLogin(event);
+                while (server.calls == 0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            };
+            const Handle first = g.NewEvent(), second = same_event ? first : g.NewEvent();
+            request(old, first);
+            CHECK(g.Wait(first, 50000000) == kTimeout);
+            request(newer, second);
+            if (!same_event) CHECK(g.Wait(first, 0) == kResultSuccess);
+            CHECK(g.Wait(second, 50000000) == kTimeout);
+
+            newer.release = true;
+            REQUIRE(g.WaitForHost(second));
+            old.release = true;
+            for (int i = 0; i < 20; ++i) {  // time for the late failure to arrive
+                CHECK(g.Wait(first, 20000000) == kTimeout);
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            CHECK(g.CallStatic({0x00290000}, 0x138)[0] == 1);
+            CHECK(g.Call({0x00230000}, 2)[1] == kResultSuccess);
+        });
+    }
+}
+
 TEST_CASE("frd:u --internet: nobody is a friend, nothing happens, and requests that are refused still end") {
     Folder folder;
     folder.WriteIdentity();

@@ -80,6 +80,13 @@ constexpr Result NascError(u32 nasc_result) {
     return MakeResult(nasc_result, kModuleFrd, 11, 25);  // Internal, Status
 }
 
+// What the host thread of a login leaves for the scheduler thread. It holds no kernel object, so a run can end
+// while the account server is still being waited for.
+struct NascAnswer {
+    std::atomic<bool> done{false};
+    HttpsResponse response;
+};
+
 // The Module of Azahar: shared by every session.
 struct FrdState {
     bool logged_in = false;
@@ -90,6 +97,8 @@ struct FrdState {
     std::optional<frd::OnlineIdentity> identity;
     u64 title_id = 0;
     frd::GameAuthenticationData authentication;
+    std::shared_ptr<NascAnswer> pending;  // the newest RequestGameAuthentication's, until it is answered
+    std::shared_ptr<Event> pending_event;
     Result last_response = kResultSuccess;
     std::shared_ptr<Event> notification_event;  // never signalled: nothing happens to no friends
 };
@@ -107,17 +116,11 @@ std::string DeviceTime() {
     return text;
 }
 
-// What the host thread of a login leaves for the scheduler thread. It holds no kernel object, so a run can end
-// while the account server is still being waited for.
-struct NascAnswer {
-    std::atomic<bool> done{false};
-    HttpsResponse response;
-};
-
-void AwaitLogin(Kernel& kernel, std::shared_ptr<FrdState> state, std::shared_ptr<NascAnswer> answer,
-                std::shared_ptr<Event> event) {
-    kernel.ScheduleAt(kernel.NowTicks() + NsToTicks(10000000), [&kernel, state, answer, event] {
-        if (!answer->done) return AwaitLogin(kernel, state, answer, event);
+void AwaitLogin(Kernel& kernel, std::shared_ptr<FrdState> state, std::shared_ptr<NascAnswer> answer) {
+    kernel.ScheduleAt(kernel.NowTicks() + NsToTicks(10000000), [&kernel, state, answer] {
+        if (state->pending != answer) return;  // a newer request took its place
+        if (!answer->done) return AwaitLogin(kernel, state, answer);
+        state->pending = nullptr;
         state->authentication = frd::ParseLoginResponse(answer->response);
         const u32 code = state->authentication.nasc_result;
         state->last_response = code == 1 ? kResultSuccess : NascError(code);
@@ -127,7 +130,7 @@ void AwaitLogin(Kernel& kernel, std::shared_ptr<FrdState> state, std::shared_ptr
             MH4N_LOG(Error, kLog, "the account server did not let the game in: NASC code {} (999: no usable answer), "
                      "HTTP status {} (0: no connection)", code, answer->response.status);
         }
-        if (event) event->Signal();
+        if (const std::shared_ptr<Event> event = std::move(state->pending_event)) event->Signal();
     });
 }
 
@@ -234,6 +237,7 @@ private:
         Kernel& kernel = Context().GetKernel();
         kernel.ScheduleAt(kernel.NowTicks() + NsToTicks(kLoginDelayMs * 1000000ull), [state] {
             state->logged_in = true;
+            state->last_response = kResultSuccess;
             if (state->login_event) {
                 state->login_event->Signal();
             }
@@ -360,7 +364,7 @@ private:
         request.MakeReply(1, 0).Push(kResultSuccess);
     }
 
-    // Outputs: the result of the last login (always success without --internet).
+    // Outputs: the result of the last login or request (always success without --internet).
     void GetLastResponseResult(Request& request) {
         request.MakeReply(1, 0).Push(state_->last_response);
     }
@@ -442,6 +446,9 @@ private:
         std::shared_ptr<Event> event = request.PopObject<Event>();
         MH4N_LOG(Info, kLog, "called, game server id {:08X}", login.game_server_id);
 
+        // The request this one replaces ends now; if the game waits on the same event, that is this one's.
+        if (state_->pending_event && state_->pending_event != event) state_->pending_event->Signal();
+        state_->pending_event = std::move(event);
         state_->authentication = {};
         auto answer = std::make_shared<NascAnswer>();
         const HttpsPost* post = Registry<HttpsPost>::Instance().Find("platform");
@@ -460,7 +467,8 @@ private:
                      state_->identity ? "this build has no HTTPS" : "there is no online identity");
             answer->done = true;
         }
-        AwaitLogin(Context().GetKernel(), state_, answer, std::move(event));
+        state_->pending = answer;
+        AwaitLogin(Context().GetKernel(), state_, answer);
         request.MakeReply(1, 0).Push(kResultSuccess);
     }
 

@@ -176,11 +176,11 @@ struct Soc {
         return Ret({ipc::MakeHeader(0xA, 4, 6), Fd(fd), size, 0, to_size, ipc::CallingPidDesc(), 0,
                     ipc::StaticBufferDesc(size, 2), in, ipc::StaticBufferDesc(to_size, 1), in2});
     }
-    // SendToMultiple: `to` holds addresses of 8 bytes, one after the other
-    s32 SendMultiple(s32 fd, const std::vector<u8>& data, const std::vector<u8>& to) {
+    // SendToMultiple: `to` holds addresses of `addr_len` bytes, one after the other
+    s32 SendMultiple(s32 fd, const std::vector<u8>& data, const std::vector<u8>& to, u32 addr_len = 8) {
         Write(in, data), Write(in2, to);
         const u32 size = static_cast<u32>(data.size()), to_size = static_cast<u32>(to.size());
-        return Ret({ipc::MakeHeader(0x20, 5, 6), Fd(fd), size, 0, 8, to_size, ipc::CallingPidDesc(), 0,
+        return Ret({ipc::MakeHeader(0x20, 5, 6), Fd(fd), size, 0, addr_len, to_size, ipc::CallingPidDesc(), 0,
                     ipc::StaticBufferDesc(size, 2), in, ipc::StaticBufferDesc(to_size, 1), in2});
     }
     // SendToOther
@@ -391,6 +391,7 @@ TEST_CASE("soc:U --internet: SendToMultiple sends to every address from the sock
             CHECK(data == Bytes("hall"));
             CHECK(from == InetAddr(sender_port, kLoopback));
         }
+        CHECK(s.SendMultiple(sender, Bytes("hall"), to, 1) == -28);  // EINVAL: no address is that short
         // a bad address stops it with its error, after the good one
         to[9] = 9;  // the second address's family
         CHECK(s.SendMultiple(sender, Bytes("hall"), to) == -5);

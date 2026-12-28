@@ -1146,6 +1146,7 @@ private:
         if (socket == nullptr) return;
         const u32 count = addr_len == 0 ? 1 : total_addr_len / addr_len;
         if (socket->host) {
+            if (addr_len != 0 && addr_len < 8) return ReplyRet(request, Err(kEinval));  // less than a sockaddr_in
             // (a count beyond the buffer's addresses would only fail at the first missing one)
             const u32 given = dest != nullptr && addr_len != 0 ? static_cast<u32>(dest->data.size() / addr_len) + 1 : 1;
             std::vector<std::optional<Address>> dests;
