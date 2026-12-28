@@ -8,7 +8,8 @@
 // Copyright 2014-2026 Citra Emulator Project / Azahar Emulator Project (soc_u.cpp)
 // Copyright 2014-2025 Citra Emulator Project / Azahar Emulator Project (soc_u.h)
 //
-// soc:U (N1-19): sockets. Azahar passes every call to the host's sockets, so what it answers depends on
+// soc:U (N1-19): sockets, in two forms. With --internet they are the host's sockets, as in Azahar
+// (soc_host.h); without it (the default) the service answers as described next. Azahar passes every call to the host's sockets, so what it answers depends on
 // the host. This service answers as Azahar does on a host whose network is down: there is no
 // interface, not even a loopback one (so Azahar's default-interface lookup, which connects to
 // 8.8.8.8, fails and GetHostId and the IP information answer zeros), no address can be reached and
@@ -31,7 +32,11 @@
 // Blocking calls wait in game time: a poll with a timeout answers when the timeout has passed on the
 // timer queue, in exact ticks; one without a timeout answers when a socket it watches is closed.
 //
-// Departures from Azahar: the answers are those of the model above, not of the host; bytes of an
+// With --internet the host's sockets are always non-blocking and the service does the waiting: what a call
+// on a blocking socket, or a poll, waits for is asked again every millisecond of game time, so no host
+// thread touches a kernel object. Only a name lookup, which blocks in the host, runs on a thread of its own.
+//
+// Departures from Azahar without --internet: the answers are those of the model above, not of the host; bytes of an
 // address reply past the fields Azahar fills (it leaves them uninitialised) are zero; a stale static
 // buffer descriptor in a reply that Azahar does not complete (an error answer of gethostbyname and
 // the like) is replaced by an empty static buffer; an address of a length or family Azahar asserts
@@ -42,26 +47,38 @@
 // clamps nfds to 0x1000.
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstring>
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "mh4n/clock.h"
 #include "mh4n/ipc.h"
 #include "mh4n/kernel.h"
 #include "mh4n/log.h"
+#include "mh4n/options.h"
 #include "mh4n/registry.h"
 #include "mh4n/service.h"
+#include "soc_host.h"
 
 namespace mh4n::soc {
 
 namespace {
 
 constexpr const char* kLog = "Service.SOC";
+
+MH4N_OPTION("runner", "--internet", "",
+            "soc:U uses this machine's network: the game's own Internet play reaches its servers and the other "
+            "consoles (default: a console whose network is down)");
+MH4N_OPTION("runner", "--internet-domain", "FROM=TO",
+            "with --internet, a name the game looks up under the domain FROM is looked up under TO instead, as in "
+            "app.nintendowifi.net=app.pretendo.cc (default: names as they are)");
 
 // ---- results ------------------------------------------------------------------------------------------
 
@@ -82,6 +99,8 @@ enum Errno : s32 {
     kEagain = 6,
     kEbadf = 8,
     kEdestAddrReq = 17,
+    kEfault = 21,
+    kEinprogress = 26,
     kEinval = 28,
     kEmfile = 33,
     kEmsgSize = 35,
@@ -164,6 +183,10 @@ Address ParseAddress(const StaticBuffer* buffer, u32 len) {
     return address;
 }
 
+host::Endpoint ToEndpoint(const Address& address) {
+    return {address.raw_port, address.raw_addr};
+}
+
 u16 Swap16(u16 value) {
     return static_cast<u16>(value >> 8 | value << 8);
 }
@@ -188,6 +211,7 @@ struct Socket {
     std::map<std::pair<int, int>, s32> int_options;
     bool linger_set = false;
     std::array<s32, 2> linger{};
+    std::shared_ptr<host::Socket> host;  // --internet: the host's socket (null: the offline model)
 };
 
 // A request that waits: a receive or an accept on one socket, or a poll.
@@ -195,6 +219,7 @@ struct Pending {
     std::shared_ptr<Request> request;
     u32 socket = 0;                         // a receive or accept: the socket it waits on
     std::function<Reply(s32 ret)> finish;   // a receive or accept: the reply for this result
+    std::function<std::optional<Reply>()> attempt;  // --internet: asks the host again; the reply once there is one
     // A poll
     bool is_poll = false;
     std::vector<std::array<u32, 3>> fds;    // fd, events (3DS bits), revents
@@ -209,6 +234,9 @@ struct SocState {
     u32 next_socket_id = 3;
     u32 next_ephemeral_port = 49152;
     std::vector<std::shared_ptr<Pending>> pending;
+    bool internet = false;  // --internet
+    std::string domain_from, domain_to;  // --internet-domain
+    bool pumping = false;   // --internet: PumpHost has its next turn scheduled
 };
 
 // ---- the offline host's option model ----------------------------------------------------------------------------
@@ -429,6 +457,8 @@ u32 EvaluatePoll(const SocState& state, Pending& pending) {
         const auto it = state.sockets.find(pending.fds[i][0]);
         if (it == state.sockets.end()) {
             revents = kPollNval;
+        } else if (it->second.host) {
+            revents = it->second.host->Poll(requested);
         } else {
             revents = SocketPollMask(it->second) & (requested | kPollErr | kPollHup | kPollNval);
         }
@@ -497,6 +527,30 @@ void CloseAllSockets(SocState& state, Kernel& kernel, u32 pid) {
     for (const u32 handle : handles) CloseSocketNow(state, kernel, handle);
 }
 
+// --internet: asks the host again, every millisecond, for what the waiting requests wait for.
+// shortcut: polling adds up to 1 ms to a waiting receive, use a host thread in poll() and Kernel::Post if that shows.
+void PumpHost(const std::shared_ptr<SocState>& state, Kernel& kernel) {
+    if (state->pumping || state->pending.empty()) return;
+    state->pumping = true;
+    const std::weak_ptr<SocState> weak = state;
+    kernel.ScheduleAt(kernel.NowTicks() + NsToTicks(1000000), [weak, &kernel] {
+        const std::shared_ptr<SocState> locked = weak.lock();
+        if (!locked) return;
+        locked->pumping = false;
+        const std::vector<std::shared_ptr<Pending>> all = locked->pending;
+        for (const std::shared_ptr<Pending>& pending : all) {
+            if (pending->request->Cancelled()) {  // its thread ended: it must not take data from the socket
+                Finish(*locked, kernel, pending, pending->request->NewReply(1, 0));
+            } else if (pending->is_poll) {
+                if (EvaluatePoll(*locked, *pending) > 0) FinishPoll(*locked, kernel, pending);
+            } else if (std::optional<Reply> reply = pending->attempt()) {
+                Finish(*locked, kernel, pending, std::move(*reply));
+            }
+        }
+        PumpHost(locked, kernel);
+    });
+}
+
 // ---- the service ------------------------------------------------------------------------------------------------------
 
 class SocU final : public Service {
@@ -537,6 +591,19 @@ public:
         Register(0x0020, "SendToMultiple", &SocU::SendToMultiple);
         Register(0x0021, "CloseSockets", &SocU::CloseSockets);
         Register(0x0023, "AddGlobalSocket", &SocU::AddGlobalSocket);
+        st_->internet = context.GetOptions().Has("--internet");
+        if (st_->internet && !host::Start()) {
+            MH4N_LOG(Error, kLog, "the host's network library did not start");
+        }
+        if (const std::string domain = context.GetOptions().GetString("--internet-domain"); !domain.empty()) {
+            const std::size_t equals = domain.find('=');
+            if (equals == 0 || equals == std::string::npos || equals + 1 == domain.size()) {
+                MH4N_LOG(Error, kLog, "--internet-domain wants FROM=TO: ignored");
+            } else {
+                st_->domain_from = domain.substr(0, equals);
+                st_->domain_to = domain.substr(equals + 1);
+            }
+        }
     }
 
 private:
@@ -567,6 +634,13 @@ private:
         Reply& reply = request.MakeReply(2, 0);
         reply.Push(kResultSuccess);
         reply.Push(ret);
+    }
+
+    static Reply RetReply(u16 command, s32 ret) {
+        Reply reply(command, 2, 0);
+        reply.Push(kResultSuccess);
+        reply.Push(ret);
+        return reply;
     }
 
     static std::vector<u8> Truncated(std::array<u8, kSockAddrSize> address, u32 max_len) {
@@ -614,11 +688,15 @@ private:
         if (st_->sockets.size() >= 1024) {
             ret = Err(kEmfile);
         } else {
-            ret = static_cast<s32>(st_->next_socket_id++);
             Socket socket;
             socket.type = type;
             socket.owner_process = pid;
-            st_->sockets[static_cast<u32>(ret)] = socket;
+            ret = 0;
+            if (st_->internet) socket.host = host::Socket::Open(type, &ret);
+            if (ret == 0) {
+                ret = static_cast<s32>(st_->next_socket_id++);
+                st_->sockets[static_cast<u32>(ret)] = socket;
+            }
         }
         MH4N_LOG(Debug, kLog, "called, pid={}, ret={}", pid, ret);
         reply.Push(kResultSuccess);
@@ -643,6 +721,7 @@ private:
 
     s32 BindImpl(Socket& socket, const Address& address) {
         if (!address.valid || address.family != kDomainInet) return Err(kEafNoSupport);
+        if (socket.host) return socket.host->Bind(ToEndpoint(address));
         if (socket.bound) return Err(kEinval);
         const u8 first = static_cast<u8>(address.raw_addr & 0xFF);
         const bool any = address.raw_addr == 0;
@@ -703,12 +782,14 @@ private:
 
     void Listen(Request& request) {
         const u32 handle = request.Pop<u32>();
-        request.Pop<u32>();  // backlog
+        const u32 backlog = request.Pop<u32>();
         const u32 pid = request.PopPid();
         Socket* socket = Holder(request, handle, pid);
         if (socket == nullptr) return;
         s32 ret = 0;
-        if (socket->type != kTypeStream) {
+        if (socket->host) {
+            ret = socket->host->Listen(backlog);
+        } else if (socket->type != kTypeStream) {
             ret = Err(kEopNotSupp);
         } else {
             if (!socket->bound) {
@@ -730,14 +811,30 @@ private:
         const u32 pid = request.PopPid();
         Socket* socket = Holder(request, handle, pid);
         if (socket == nullptr) return;
-        const auto build = [max_addr_len](s32 ret) {
+        const auto build = [max_addr_len](s32 ret, std::array<u8, kSockAddrSize> peer = {}) {
             Reply reply(0x0004, 2, 2);
             reply.Push(kResultSuccess);
             reply.Push(ret);
-            std::array<u8, kSockAddrSize> none{};
-            reply.PushStaticBuffer(Truncated(none, max_addr_len), 0);
+            reply.PushStaticBuffer(Truncated(peer, max_addr_len), 0);
             return reply;
         };
+        if (socket->host) {
+            // (what a pending request holds must not own the state that holds the request)
+            return Try(request, handle, build,
+                       [state = st_.get(), listener = socket->host, wait = socket->blocking, pid,
+                        build]() -> std::optional<Reply> {
+                           host::Endpoint peer;
+                           s32 ret = 0;
+                           Socket accepted;
+                           accepted.owner_process = pid;
+                           accepted.host = listener->Accept(&peer, &ret);
+                           if (ret == Err(kEagain) && wait) return std::nullopt;
+                           if (ret != 0) return build(ret);
+                           ret = static_cast<s32>(state->next_socket_id++);
+                           state->sockets[static_cast<u32>(ret)] = accepted;
+                           return build(ret, MakeInetAddress(peer.raw_port, peer.raw_addr));
+                       });
+        }
         if (socket->type != kTypeStream) return Answer(request, build(Err(kEopNotSupp)));
         if (!socket->listening) return Answer(request, build(Err(kEinval)));
         if (!socket->blocking) return Answer(request, build(Err(kEagain)));
@@ -750,13 +847,43 @@ private:
         request.MakeReply(header.NormalParamsSize(), header.TranslateParamsSize()) = std::move(reply);
     }
 
-    // Parks the request until the socket is closed or shut down.
-    void Wait(Request& request, u32 socket, std::function<Reply(s32)> finish) {
+    // --internet: answers with what `attempt` gives, now or once it gives something. `finish` is the reply
+    // when the socket is closed first.
+    void Try(Request& request, u32 socket, std::function<Reply(s32)> finish,
+             std::function<std::optional<Reply>()> attempt) {
+        if (std::optional<Reply> reply = attempt()) return Answer(request, std::move(*reply));
+        Wait(request, socket, std::move(finish), std::move(attempt));
+    }
+
+    // --internet: runs `work`, a lookup that blocks in the host, on a thread of its own, and answers with its reply.
+    // shortcut: a lookup has no time limit but the host resolver's, add one if the game waits too long on a bad network.
+    void Lookup(Request& request, std::function<Reply()> work) {
+        struct Answered {
+            std::atomic<bool> done{false};
+            std::optional<Reply> reply;
+        };
+        auto answered = std::make_shared<Answered>();
+        std::thread([answered, work = std::move(work)] {
+            answered->reply = work();
+            answered->done = true;
+        }).detach();
+        Wait(request, 0, nullptr, [answered]() -> std::optional<Reply> {
+            if (!answered->done) return std::nullopt;
+            return std::move(answered->reply);
+        });
+    }
+
+    // Parks the request until the socket is closed or shut down, or `attempt` (--internet) gives its reply.
+    // Socket 0, which never exists: no socket.
+    void Wait(Request& request, u32 socket, std::function<Reply(s32)> finish,
+              std::function<std::optional<Reply>()> attempt = nullptr) {
         auto pending = std::make_shared<Pending>();
         pending->request = request.Share();
         pending->socket = socket;
         pending->finish = std::move(finish);
+        pending->attempt = std::move(attempt);
         st_->pending.push_back(pending);
+        if (st_->internet) PumpHost(st_, GetKernel());
         deferred_ = true;
     }
 
@@ -784,6 +911,16 @@ private:
             ret = Err(kEinval);
         } else if (address.family != kDomainInet) {
             ret = Err(kEafNoSupport);
+        } else if (socket->host) {
+            ret = socket->host->Connect(ToEndpoint(address));
+            if (ret == Err(kEinprogress) && socket->blocking) {
+                const auto build = [](s32 result) { return RetReply(0x0006, result); };
+                return Wait(request, handle, build, [connecting = socket->host, build]() -> std::optional<Reply> {
+                    const std::optional<s32> result = connecting->ConnectResult();
+                    if (!result) return std::nullopt;
+                    return build(*result);
+                });
+            }
         } else if (socket->listening) {
             ret = Err(kEinval);  // Linux: EISCONN is for a connected stream; a listener cannot connect
         } else {
@@ -803,25 +940,58 @@ private:
         return std::nullopt;
     }
 
+    // What a receive on a host's socket gives: its result, the data and the sender's address (3DS layout).
+    using ReceiveReply = std::function<Reply(s32 ret, std::vector<u8> data, std::vector<u8> from)>;
+
+    // The bytes of the address in a receive's reply.
+    static std::vector<u8> FromBytes(u32 addr_len, const std::vector<u8>& from) {
+        std::vector<u8> bytes(std::min<u32>(addr_len, 0x1000), 0);
+        std::copy_n(from.begin(), std::min(from.size(), bytes.size()), bytes.begin());
+        return bytes;
+    }
+
+    void ReceiveHost(Request& request, u32 handle, u32 len, u32 flags, ReceiveReply build) {
+        // (std::map keeps the socket where it is, and closing it ends the wait)
+        const Socket* socket = &st_->sockets.at(handle);
+        const bool wait = socket->blocking && !(flags & kMsgDontWait);
+        Try(request, handle, [build](s32 ret) { return build(ret, {}, {}); },
+            [socket, wait, flags, len, build]() -> std::optional<Reply> {
+                // (no datagram is larger, and a stream may give less than asked)
+                std::vector<u8> data(std::min<u32>(len, 0x10000));
+                std::optional<host::Endpoint> from;
+                s32 ret = socket->host->Receive(data, flags, &from);
+                if (ret == Err(kEagain) && socket->shutdown_rd) ret = 0;
+                if (ret == Err(kEagain) && wait) return std::nullopt;
+                data.resize(static_cast<std::size_t>(std::max(ret, 0)));
+                std::vector<u8> address;
+                if (from) {
+                    const auto bytes = MakeInetAddress(from->raw_port, from->raw_addr);
+                    address.assign(bytes.begin(), bytes.end());
+                }
+                return build(ret, std::move(data), std::move(address));
+            });
+    }
+
     // 0x00080102: handle, length, flags, address length, the calling PID. Reply: result, the result,
     // the bytes received, the data (static buffer 0), the address (static buffer 1).
     void RecvFrom(Request& request) {
         const u32 handle = request.Pop<u32>();
-        request.Pop<u32>();  // length
+        const u32 len = request.Pop<u32>();
         const u32 flags = request.Pop<u32>();
         const u32 addr_len = request.Pop<u32>();
         const u32 pid = request.PopPid();
         Socket* socket = Holder(request, handle, pid);
         if (socket == nullptr) return;
-        const auto build = [addr_len](s32 ret) {
+        const auto build = [addr_len](s32 ret, std::vector<u8> data = {}, std::vector<u8> from = {}) {
             Reply reply(0x0008, 3, 4);
             reply.Push(kResultSuccess);
             reply.Push(ret);
             reply.Push<s32>(ret > 0 ? ret : 0);
-            reply.PushStaticBuffer({}, 0);
-            reply.PushStaticBuffer(std::vector<u8>(std::min<u32>(addr_len, 0x1000), 0), 1);
+            reply.PushStaticBuffer(std::move(data), 0);
+            reply.PushStaticBuffer(FromBytes(addr_len, from), 1);
             return reply;
         };
+        if (socket->host) return ReceiveHost(request, handle, len, flags, build);
         const std::optional<s32> result = RecvResult(*socket, flags);
         if (result) return Answer(request, build(*result));
         Wait(request, handle, build);
@@ -831,19 +1001,20 @@ private:
     // result, the result, the address (static buffer 0), the data buffer.
     void RecvFromOther(Request& request) {
         const u32 handle = request.Pop<u32>();
-        request.Pop<u32>();
+        const u32 len = request.Pop<u32>();
         const u32 flags = request.Pop<u32>();
         const u32 addr_len = request.Pop<u32>();
         const u32 pid = request.PopPid();
         const MappedBuffer* buffer = request.PopMappedBuffer();
         Socket* socket = Holder(request, handle, pid);
         if (socket == nullptr) return;
-        const auto build = [addr_len, buffer](s32 ret) {
+        const auto build = [addr_len, buffer](s32 ret, std::vector<u8> data = {}, std::vector<u8> from = {}) {
             Reply reply(0x0007, 2, 4);
             reply.Push(kResultSuccess);
             reply.Push(ret);
-            reply.PushStaticBuffer(std::vector<u8>(std::min<u32>(addr_len, 0x1000), 0), 0);
+            reply.PushStaticBuffer(FromBytes(addr_len, from), 0);
             if (buffer != nullptr) {
+                if (!data.empty()) buffer->Write(data.data(), 0, static_cast<u32>(data.size()));
                 reply.PushMappedBuffer(*buffer);
             } else {
                 reply.Push<u32>(0);
@@ -851,24 +1022,61 @@ private:
             }
             return reply;
         };
+        if (socket->host) {
+            return ReceiveHost(request, handle, std::min(len, buffer != nullptr ? buffer->Size() : 0), flags, build);
+        }
         const std::optional<s32> result = RecvResult(*socket, flags);
         if (result) return Answer(request, build(*result));
         Wait(request, handle, build);
     }
 
+    // The destination `index` of a send; nullopt: none was given.
+    static std::optional<Address> Destination(const StaticBuffer* dest, u32 addr_len, u32 index) {
+        if (addr_len == 0) return std::nullopt;
+        StaticBuffer view;
+        const std::size_t offset = static_cast<std::size_t>(index) * addr_len;
+        if (dest != nullptr && offset <= dest->data.size()) {
+            view.data.assign(dest->data.begin() + static_cast<std::ptrdiff_t>(offset), dest->data.end());
+        }
+        return ParseAddress(&view, addr_len);
+    }
+
+    static std::vector<u8> SendData(const StaticBuffer* buffer, u32 len) {
+        if (buffer == nullptr) return {};
+        return {buffer->data.begin(),
+                buffer->data.begin() + static_cast<std::ptrdiff_t>(std::min<std::size_t>(len, buffer->data.size()))};
+    }
+
+    // Sends `data` to each destination in turn, up to the first failure. A blocking stream sends all of it.
+    void SendHost(Request& request, u32 handle, const Socket& socket, u32 flags, std::vector<u8> data,
+                  std::vector<std::optional<Address>> dests, std::function<Reply(s32)> build) {
+        const bool wait = socket.blocking && !(flags & kMsgDontWait);
+        Try(request, handle, build,
+            [host = socket.host, wait, flags, data = std::move(data), dests = std::move(dests), build,
+             index = std::size_t{0}, sent = std::size_t{0}]() mutable -> std::optional<Reply> {
+                for (;;) {
+                    const std::optional<Address>& dest = dests[index];
+                    if (dest && !dest->valid) return build(Err(kEinval));
+                    if (dest && dest->family != kDomainInet) return build(Err(kEafNoSupport));
+                    const host::Endpoint to = dest ? ToEndpoint(*dest) : host::Endpoint{};
+                    const s32 ret = host->Send(std::span<const u8>(data).subspan(sent), flags, dest ? &to : nullptr);
+                    if (ret == Err(kEagain) && wait) return std::nullopt;
+                    if (ret < 0) return build(sent > 0 ? static_cast<s32>(sent) : ret);
+                    sent += static_cast<std::size_t>(ret);
+                    if (wait && sent < data.size()) continue;
+                    if (++index == dests.size()) return build(static_cast<s32>(sent));
+                    sent = 0;
+                }
+            });
+    }
+
     // SendToImpl on the offline host.
-    s32 SendResult(const Socket& socket, u32 len, u32 addr_len, const StaticBuffer* dest,
-                   std::size_t dest_offset) const {
+    static s32 SendResult(const Socket& socket, u32 len, const std::optional<Address>& address) {
         if (socket.type == kTypeStream) return Err(kEpipe);
         if (len > 65535) return Err(kEmsgSize);
-        if (addr_len == 0) return Err(kEdestAddrReq);
-        StaticBuffer view;
-        if (dest != nullptr && dest_offset <= dest->data.size()) {
-            view.data.assign(dest->data.begin() + static_cast<std::ptrdiff_t>(dest_offset), dest->data.end());
-        }
-        const Address address = ParseAddress(&view, addr_len);
-        if (!address.valid) return Err(kEinval);
-        if (address.family != kDomainInet) return Err(kEafNoSupport);
+        if (!address) return Err(kEdestAddrReq);
+        if (!address->valid) return Err(kEinval);
+        if (address->family != kDomainInet) return Err(kEafNoSupport);
         return Err(kEnetUnreach);
     }
 
@@ -877,23 +1085,31 @@ private:
     void SendToOther(Request& request) {
         const u32 handle = request.Pop<u32>();
         const u32 len = request.Pop<u32>();
-        request.Pop<u32>();  // flags: an offline send ignores them
+        const u32 flags = request.Pop<u32>();  // an offline send ignores them
         const u32 addr_len = request.Pop<u32>();
         const u32 pid = request.PopPid();
         const StaticBuffer* dest = request.PopStaticBuffer();
         const MappedBuffer* data = request.PopMappedBuffer();
         Socket* socket = Holder(request, handle, pid);
         if (socket == nullptr) return;
-        const s32 ret = SendResult(*socket, len, addr_len, dest, 0);
-        Reply& reply = request.MakeReply(2, 2);
-        reply.Push(kResultSuccess);
-        reply.Push(ret);
-        if (data != nullptr) {
-            reply.PushMappedBuffer(*data);
-        } else {
-            reply.Push<u32>(0);
-            reply.Push<u32>(0);
+        const auto build = [data](s32 ret) {
+            Reply reply(0x0009, 2, 2);
+            reply.Push(kResultSuccess);
+            reply.Push(ret);
+            if (data != nullptr) {
+                reply.PushMappedBuffer(*data);
+            } else {
+                reply.Push<u32>(0);
+                reply.Push<u32>(0);
+            }
+            return reply;
+        };
+        if (!socket->host) return Answer(request, build(SendResult(*socket, len, Destination(dest, addr_len, 0))));
+        std::vector<u8> bytes(std::min(len, data != nullptr ? data->Size() : 0));
+        if (!bytes.empty() && !data->Read(bytes.data(), 0, static_cast<u32>(bytes.size()))) {
+            return Answer(request, build(Err(kEfault)));
         }
+        SendHost(request, handle, *socket, flags, std::move(bytes), {Destination(dest, addr_len, 0)}, build);
     }
 
     // 0x000A0106: handle, length, flags, address length, the calling PID, the data and the
@@ -901,14 +1117,18 @@ private:
     void SendToSingle(Request& request) {
         const u32 handle = request.Pop<u32>();
         const u32 len = request.Pop<u32>();
-        request.Pop<u32>();  // flags
+        const u32 flags = request.Pop<u32>();
         const u32 addr_len = request.Pop<u32>();
         const u32 pid = request.PopPid();
-        request.PopStaticBuffer();
+        const StaticBuffer* data = request.PopStaticBuffer();
         const StaticBuffer* dest = request.PopStaticBuffer();
         Socket* socket = Holder(request, handle, pid);
         if (socket == nullptr) return;
-        ReplyRet(request, SendResult(*socket, len, addr_len, dest, 0));
+        if (socket->host) {
+            return SendHost(request, handle, *socket, flags, SendData(data, len), {Destination(dest, addr_len, 0)},
+                            [](s32 ret) { return RetReply(0x000A, ret); });
+        }
+        ReplyRet(request, SendResult(*socket, len, Destination(dest, addr_len, 0)));
     }
 
     // 0x00200146: handle, length, flags, address length, total length of the addresses, the PID, the
@@ -916,19 +1136,27 @@ private:
     void SendToMultiple(Request& request) {
         const u32 handle = request.Pop<u32>();
         const u32 len = request.Pop<u32>();
-        request.Pop<u32>();  // flags
+        const u32 flags = request.Pop<u32>();
         const u32 addr_len = request.Pop<u32>();
         const u32 total_addr_len = request.Pop<u32>();
         const u32 pid = request.PopPid();
-        request.PopStaticBuffer();
+        const StaticBuffer* data = request.PopStaticBuffer();
         const StaticBuffer* dest = request.PopStaticBuffer();
         Socket* socket = Holder(request, handle, pid);
         if (socket == nullptr) return;
         const u32 count = addr_len == 0 ? 1 : total_addr_len / addr_len;
+        if (socket->host) {
+            // (a count beyond the buffer's addresses would only fail at the first missing one)
+            const u32 given = dest != nullptr && addr_len != 0 ? static_cast<u32>(dest->data.size() / addr_len) + 1 : 1;
+            std::vector<std::optional<Address>> dests;
+            for (u32 k = 0; k < std::clamp(count, 1u, given); ++k) dests.push_back(Destination(dest, addr_len, k));
+            return SendHost(request, handle, *socket, flags, SendData(data, len), std::move(dests),
+                            [](s32 ret) { return RetReply(0x0020, ret); });
+        }
         s32 ret = 0;
         u32 i = 0;
         do {
-            ret = SendResult(*socket, len, addr_len, dest, static_cast<std::size_t>(i) * addr_len);
+            ret = SendResult(*socket, len, Destination(dest, addr_len, i));
             ++i;
         } while (i < count && ret >= 0);
         ReplyRet(request, ret);
@@ -954,6 +1182,10 @@ private:
         s32 ret;
         if (how < 0 || how > 2) {
             ret = Err(kEinval);
+        } else if (socket->host) {
+            ret = socket->host->Shutdown(how);
+            // (also after ENOTCONN, as the kernel does: the next attempt of a waiting receive then ends)
+            socket->shutdown_rd = socket->shutdown_rd || how != 1;
         } else {
             // The kernel records the shutdown even for a socket that was never connected, and
             // answers ENOTCONN; a listening socket that is shut down for reading is disconnected.
@@ -973,14 +1205,16 @@ private:
         ReplyRet(request, ret);
     }
 
-    static std::vector<u8> HostByNameData(const std::string& name, u32 raw_addr) {
+    static std::vector<u8> HostByNameData(const std::string& name, const std::vector<u32>& raw_addrs) {
         std::vector<u8> data(0x1A88, 0);
         // addr_type (AF_INET), addr_len, addr_count, alias_count, h_name[256], aliases, addresses
         data[0] = 2;
         data[2] = 4;
-        data[4] = 1;
+        data[4] = static_cast<u8>(std::min<std::size_t>(raw_addrs.size(), 24));
         std::memcpy(&data[8], name.data(), std::min<std::size_t>(name.size(), 255));
-        std::memcpy(&data[8 + 256 + 24 * 256], &raw_addr, 4);
+        for (std::size_t i = 0; i < data[4]; ++i) {
+            std::memcpy(&data[8 + 256 + 24 * 256 + i * 16], &raw_addrs[i], 4);
+        }
         return data;
     }
 
@@ -991,12 +1225,26 @@ private:
         request.Pop<u32>();
         const StaticBuffer* name_buffer = request.PopStaticBuffer();
         const std::string name = CString(name_buffer, 0x3FFFF);
+        if (st_->internet) {
+            return Lookup(request, [name, asked = host::ReplaceDomain(name, st_->domain_from, st_->domain_to)] {
+                std::vector<host::AddressEntry> found;
+                std::vector<u32> raw_addrs;
+                if (host::GetAddrInfo(asked.c_str(), nullptr, 0, kDomainInet, kTypeStream, 0, &found) == 0) {
+                    for (const host::AddressEntry& entry : found) raw_addrs.push_back(entry.address.raw_addr);
+                }
+                Reply reply(0x000D, 2, 2);
+                reply.Push(kResultSuccess);
+                reply.Push(raw_addrs.empty() ? Err(kEnetUnreach) : 0);
+                reply.PushStaticBuffer(raw_addrs.empty() ? std::vector<u8>() : HostByNameData(name, raw_addrs), 0);
+                return reply;
+            });
+        }
         Reply& reply = request.MakeReply(2, 2);
         reply.Push(kResultSuccess);
         u32 raw_addr = 0;
         if (ResolveOffline(name, &raw_addr)) {
             reply.Push<s32>(0);
-            reply.PushStaticBuffer(HostByNameData(name, raw_addr), 0);
+            reply.PushStaticBuffer(HostByNameData(name, {raw_addr}), 0);
         } else {
             reply.Push(Err(kEnetUnreach));  // the errno the resolver leaves
             reply.PushStaticBuffer({}, 0);
@@ -1005,6 +1253,7 @@ private:
     }
 
     // 0x000E00C2...: address length, type, output length, the address (static buffer).
+    // shortcut: no reverse lookup with --internet either, add one if a trace shows the game asking.
     void GetHostByAddr(Request& request) {
         request.Pop<u32>();
         request.Pop<u32>();
@@ -1046,6 +1295,16 @@ private:
             if (protocol != 0 && socktype == 0) socktype = protocol == 6 ? 1 : 2;
         }
 
+        if (st_->internet) {
+            return Lookup(request, [=] {
+                std::vector<host::AddressEntry> entries;
+                const s32 result =
+                    host::GetAddrInfo(has_node ? node_text.c_str() : nullptr, has_service ? service_text.c_str() : nullptr,
+                                      flags, family, socktype, protocol, &entries);
+                return AddrInfoReply(result, entries, out_size);
+            });
+        }
+
         s32 ret = 0;
         u32 raw_addr = 0;
         u16 raw_port = 0;
@@ -1075,43 +1334,46 @@ private:
             }
         }
 
-        const u32 out_limit = std::min<u32>(out_size, 0x3FFFF);
-        std::vector<u8> out(ret == 0 ? out_limit : 0, 0);
-        u32 count = 0;
+        std::vector<host::AddressEntry> entries;
         if (ret == 0) {
-            struct Variant {
-                s32 type, proto;
-            };
-            std::vector<Variant> variants;
+            const std::string canonical = (flags & 2) && has_node ? node_text : std::string();
             if (socktype == 0) {
-                variants = {{1, 6}, {2, 17}, {-1, 0}};  // stream, datagram and raw (3DS has no raw)
+                // stream, datagram and raw (3DS has no raw)
+                entries = {{flags & 0xF, 1, 6, {raw_port, raw_addr}, canonical},
+                           {flags & 0xF, 2, 17, {raw_port, raw_addr}, {}},
+                           {flags & 0xF, -1, 0, {raw_port, raw_addr}, {}}};
             } else {
-                variants = {{socktype, protocol}};
-            }
-            std::size_t pos = 0;
-            for (const Variant& variant : variants) {
-                if (sizeof(CTRAddrInfo) <= out_limit - pos) {
-                    // ai_flags (the hints', 3DS bits), ai_family, ai_socktype, ai_protocol, ai_addrlen,
-                    // ai_canonname[256], ai_addr
-                    std::array<u8, sizeof(CTRAddrInfo)> entry{};
-                    const s32 words[5] = {flags & 0xF, 2, variant.type, variant.proto, 8};
-                    std::memcpy(entry.data(), words, sizeof(words));
-                    if ((flags & 2) && count == 0 && has_node) {
-                        std::memcpy(entry.data() + 20, node_text.data(), std::min<std::size_t>(node_text.size(), 255));
-                    }
-                    const auto addr = MakeInetAddress(raw_port, raw_addr);
-                    std::memcpy(entry.data() + 20 + 256, addr.data(), addr.size());
-                    std::memcpy(out.data() + pos, entry.data(), entry.size());
-                    pos += entry.size();
-                }
-                ++count;
+                entries = {{flags & 0xF, socktype, protocol, {raw_port, raw_addr}, canonical}};
             }
         }
-        Reply& reply = request.MakeReply(3, 2);
+        Answer(request, AddrInfoReply(ret, entries, out_size));
+    }
+
+    // The entries that fit in `out_size`, and the count of all of them.
+    static Reply AddrInfoReply(s32 ret, const std::vector<host::AddressEntry>& entries, u32 out_size) {
+        const u32 out_limit = std::min<u32>(out_size, 0x3FFFF);
+        std::vector<u8> out(ret == 0 ? out_limit : 0, 0);
+        std::size_t pos = 0;
+        for (const host::AddressEntry& from : entries) {
+            if (sizeof(CTRAddrInfo) > out_limit - pos) break;
+            // ai_flags (the hints', 3DS bits), ai_family, ai_socktype, ai_protocol, ai_addrlen,
+            // ai_canonname[256], ai_addr
+            std::array<u8, sizeof(CTRAddrInfo)> entry{};
+            const s32 words[5] = {from.flags, 2, from.socktype, from.protocol, 8};
+            std::memcpy(entry.data(), words, sizeof(words));
+            std::memcpy(entry.data() + 20, from.canonical_name.data(),
+                        std::min<std::size_t>(from.canonical_name.size(), 255));
+            const auto addr = MakeInetAddress(from.address.raw_port, from.address.raw_addr);
+            std::memcpy(entry.data() + 20 + 256, addr.data(), addr.size());
+            std::memcpy(out.data() + pos, entry.data(), entry.size());
+            pos += entry.size();
+        }
+        Reply reply(0x000F, 3, 2);
         reply.Push(kResultSuccess);
         reply.Push(ret);
-        reply.Push(count);
+        reply.Push(static_cast<u32>(entries.size()));
         reply.PushStaticBuffer(std::move(out), 0);
+        return reply;
     }
 
     struct CTRAddrInfo {
@@ -1127,32 +1389,46 @@ private:
         const s32 flags = request.Pop<s32>();
         const StaticBuffer* sa = request.PopStaticBuffer();
         const Address address = ParseAddress(sa, socklen);
-        // the reply buffers are small static buffers: a longer request is clamped
-        constexpr u32 kMaxNameInfo = 0x1000;
-        std::vector<u8> host(std::min(hostlen, kMaxNameInfo), 0), serv(std::min(servlen, kMaxNameInfo), 0);
         s32 ret = 0;
+        std::string host_text, serv_text;
         if (!address.valid || address.family != kDomainInet) {
             ret = -kEaiNoName;
         } else {
-            std::string host_text = DottedQuad(address.raw_addr);
+            if (st_->internet) {
+                return Lookup(request, [=, endpoint = ToEndpoint(address)] {
+                    std::string node, service;
+                    const s32 result = host::GetNameInfo(endpoint, flags, &node, &service);
+                    return NameInfoReply(result, node, service, hostlen, servlen);
+                });
+            }
+            host_text = DottedQuad(address.raw_addr);
             const u8 loopback[4] = {127, 0, 0, 1};
             u32 raw_loopback;
             std::memcpy(&raw_loopback, loopback, 4);
             if (!(flags & 2) && address.raw_addr == raw_loopback) host_text = "localhost";
             if ((flags & 4) && host_text != "localhost" && !(flags & 2)) ret = -kEaiNoName;  // NI_NAMEREQD
-            const std::string serv_text = std::to_string(Swap16(address.raw_port));
-            if (ret == 0 && !host.empty() && host_text.size() + 1 > host.size()) ret = -12;  // EAI_OVERFLOW
-            if (ret == 0 && !serv.empty() && serv_text.size() + 1 > serv.size()) ret = -12;
-            if (ret == 0) {
-                if (!host.empty()) std::memcpy(host.data(), host_text.c_str(), host_text.size() + 1);
-                if (!serv.empty()) std::memcpy(serv.data(), serv_text.c_str(), serv_text.size() + 1);
-            }
+            serv_text = std::to_string(Swap16(address.raw_port));
         }
-        Reply& reply = request.MakeReply(2, 4);
+        Answer(request, NameInfoReply(ret, host_text, serv_text, hostlen, servlen));
+    }
+
+    static Reply NameInfoReply(s32 ret, const std::string& host_text, const std::string& serv_text, u32 hostlen,
+                               u32 servlen) {
+        // the reply buffers are small static buffers: a longer request is clamped
+        constexpr u32 kMaxNameInfo = 0x1000;
+        std::vector<u8> host(std::min(hostlen, kMaxNameInfo), 0), serv(std::min(servlen, kMaxNameInfo), 0);
+        if (ret == 0 && !host.empty() && host_text.size() + 1 > host.size()) ret = -12;  // EAI_OVERFLOW
+        if (ret == 0 && !serv.empty() && serv_text.size() + 1 > serv.size()) ret = -12;
+        if (ret == 0) {
+            if (!host.empty()) std::memcpy(host.data(), host_text.c_str(), host_text.size() + 1);
+            if (!serv.empty()) std::memcpy(serv.data(), serv_text.c_str(), serv_text.size() + 1);
+        }
+        Reply reply(0x0010, 2, 4);
         reply.Push(kResultSuccess);
         reply.Push(ret);
         reply.PushStaticBuffer(std::move(host), 0);
         reply.PushStaticBuffer(std::move(serv), 1);
+        return reply;
     }
 
     // 0x00110144: handle, level, option, length, the calling PID. Reply: result, the error, the length,
@@ -1169,6 +1445,11 @@ private:
         std::vector<u8> optval(std::min<u32>(optlen, 0x1000), 0);
         if (optname < 0) {
             err = 22;  // EINVAL, not translated: Azahar returns the host's number
+        } else if (socket->host) {
+            std::vector<u8> value;
+            err = socket->host->GetOption(level, optname, &value);
+            // an int into 1 or 2 bytes keeps its low ones; the rest of a longer buffer stays zero
+            std::copy_n(value.begin(), std::min(value.size(), optval.size()), optval.begin());
         } else {
             const PlatformOption option = TranslateSockOpt(level, optname);
             if (!IsKnownOption(option.level, option.name)) {
@@ -1223,6 +1504,9 @@ private:
         s32 err = 0;
         if (optname < 0) {
             err = 22;  // EINVAL, not translated
+        } else if (socket->host) {
+            err = socket->host->SetOption(level, optname, value);
+            if (err != 0) MH4N_LOG(Warning, kLog, "setsockopt level={:#x} option={:#x}: {}", level, optname, err);
         } else {
             const PlatformOption option = TranslateSockOpt(level, optname);
             if (!IsKnownOption(option.level, option.name)) {
@@ -1321,6 +1605,7 @@ private:
             return;
         }
         st_->pending.push_back(pending);
+        if (st_->internet) PumpHost(st_, GetKernel());
         if (timeout > 0) {
             Kernel& kernel = GetKernel();
             const u64 ticks = NsToTicks(static_cast<u64>(timeout) * 1000000ull);
@@ -1338,6 +1623,7 @@ private:
     }
 
     // 0x00150042: handle, the calling PID. Reply: result, 0 (never at the mark).
+    // shortcut: 0 with --internet too, ask the host if the game ever reads out-of-band data.
     void SockAtMark(Request& request) {
         const u32 handle = request.Pop<u32>();
         const u32 pid = request.PopPid();
@@ -1347,11 +1633,11 @@ private:
         reply.Push<u32>(0);
     }
 
-    // The default interface: none can reach the internet, so the host id is 0.
+    // The address of the default interface; offline none can reach the internet, so the host id is 0.
     void GetHostId(Request& request) {
         Reply& reply = request.MakeReply(2, 0);
         reply.Push(kResultSuccess);
-        reply.Push<u32>(0);
+        reply.Push<u32>(st_->internet ? host::DefaultInterface().address : 0);
     }
 
     // 0x00170082: handle, the longest address, the calling PID. Reply: result, the result, the address.
@@ -1361,24 +1647,33 @@ private:
         const u32 pid = request.PopPid();
         Socket* socket = Holder(request, handle, pid);
         if (socket == nullptr) return;
-        const auto address = MakeInetAddress(socket->bound_raw_port, socket->bound_raw_addr);
+        host::Endpoint name{socket->bound_raw_port, socket->bound_raw_addr};
+        const s32 ret = socket->host ? socket->host->Name(false, &name) : 0;
+        const auto address = MakeInetAddress(name.raw_port, name.raw_addr);
         Reply& reply = request.MakeReply(2, 2);
         reply.Push(kResultSuccess);
-        reply.Push<s32>(0);
+        reply.Push(ret);
         reply.PushStaticBuffer(Truncated(address, max_addr_len), 0);
-        MH4N_LOG(Debug, kLog, "called, pid={}, fd={}, ret=0", pid, handle);
+        MH4N_LOG(Debug, kLog, "called, pid={}, fd={}, ret={}", pid, handle, ret);
     }
 
     void GetPeerName(Request& request) {
         const u32 handle = request.Pop<u32>();
         const u32 max_addr_len = request.Pop<u32>();
         const u32 pid = request.PopPid();
-        if (Holder(request, handle, pid) == nullptr) return;
-        std::array<u8, kSockAddrSize> none{};
+        const Socket* socket = Holder(request, handle, pid);
+        if (socket == nullptr) return;
+        std::array<u8, kSockAddrSize> address{};
+        s32 ret = Err(kEnotConn);
+        if (socket->host) {
+            host::Endpoint name;
+            ret = socket->host->Name(true, &name);
+            if (ret == 0) address = MakeInetAddress(name.raw_port, name.raw_addr);
+        }
         Reply& reply = request.MakeReply(2, 2);
         reply.Push(kResultSuccess);
-        reply.Push(Err(kEnotConn));
-        reply.PushStaticBuffer(Truncated(none, max_addr_len), 0);
+        reply.Push(ret);
+        reply.PushStaticBuffer(Truncated(address, max_addr_len), 0);
     }
 
     // 0x00190000: closes the sockets of the calling process and forgets the process.
@@ -1406,7 +1701,9 @@ private:
                 // a fake MAC address of zeros
                 err = 0;
             } else if (opt_name == kNetoptIpInfo) {
-                // the default interface info: there is no interface, so zeros
+                // the default interface info: offline there is no interface, so zeros
+                const host::InterfaceInfo info = st_->internet ? host::DefaultInterface() : host::InterfaceInfo{};
+                if (opt_data.size() >= sizeof info) std::memcpy(opt_data.data(), &info, sizeof info);
                 err = 0;
             } else {
                 MH4N_LOG(Error, kLog, "(STUBBED) called, level={} opt_name={}", level, opt_name);
