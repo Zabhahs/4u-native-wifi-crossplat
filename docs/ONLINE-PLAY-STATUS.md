@@ -16,14 +16,14 @@ MH4U only.
 |---|---|
 | Requirements (the single PRD) | `docs/PRD-online-play-node.md`. Section 12 overrides earlier sections |
 | This status file | `docs/ONLINE-PLAY-STATUS.md` |
-| Findings, 79 entries, each marked tested / read in code / inferred | `docs/online-play-findings.md` on branch `claude/hopeful-wright-gm9cb0` |
-| Research notes (call sequence, Pretendo architecture, protocol) | `docs/pretendo/research/` on branch `claude/hopeful-wright-gm9cb0` |
-| Older PRD, superseded | `docs/pretendo/PRD.md` on branch `claude/hopeful-wright-gm9cb0` |
+| Findings, 79 entries, each marked tested / read in code / inferred | `docs/online-play-findings.md` |
+| Research notes (call sequence, Pretendo architecture, protocol) | `docs/pretendo/research/` |
+| Older PRD, superseded | `docs/pretendo/PRD.md` |
 | Internet-mode code | Branch `claude/hopeful-wright-gm9cb0`, draft pull request 1 |
-| PRD and this file | Branch `claude/online-play-node-prd`, draft pull request 2 |
 
-Neither pull request is merged. A new session starts from `main` and sees none of this until
-they are merged, or until it is told to fetch these two branches.
+All documentation is on `main`. The code is not: a new session that needs it fetches branch
+`claude/hopeful-wright-gm9cb0`. The findings and research notes were copied from that branch
+at commit 4116d1e; later changes there are not reflected here until copied again.
 
 ## Decisions made by the owner
 
