@@ -32,6 +32,7 @@
 #endif
 
 #include "../../net/net_internal.h"
+#include "mh4n/internet_session.h"
 
 namespace mh4n::soc::host {
 
@@ -257,8 +258,13 @@ std::shared_ptr<Socket> Socket::Open(u32 type, s32* error) {
     return Adopt(static_cast<std::intptr_t>(::socket(AF_INET, type == 1 ? SOCK_STREAM : SOCK_DGRAM, 0)), error);
 }
 
+Socket::Socket(std::intptr_t fd) : fd_(fd) {
+    ++internet_sockets;
+}
+
 Socket::~Socket() {
     CloseNative(Native(fd_));
+    --internet_sockets;
 }
 
 s32 Socket::Bind(const Endpoint& address) {

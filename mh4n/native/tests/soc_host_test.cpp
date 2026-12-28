@@ -23,6 +23,7 @@ TEST_CASE("soc_host_test needs recomp.h (the repository around native/)" * docte
 #include <thread>
 #include <vector>
 
+#include "mh4n/internet_session.h"
 #include "mh4n/ipc.h"
 #include "mh4n/options.h"
 #include "mh4n/runtime.h"
@@ -351,6 +352,23 @@ TEST_CASE("soc:U --internet: a datagram goes round the loopback interface") {
         CHECK(s.Bind(other, InetAddr(port, kLoopback)) == -3);
         CHECK(s.Close(fd) == 0);
         CHECK(s.Bind(other, InetAddr(port, kLoopback)) == 0);
+    });
+}
+
+TEST_CASE("soc:U --internet: the internet session is active while the game has a socket open") {
+    CHECK_FALSE(InternetSessionActive());
+    Run({"--internet"}, [](Soc& s) {
+        CHECK_FALSE(InternetSessionActive());
+        const s32 fd = s.Socket(kUdp);
+        CHECK(InternetSessionActive());
+        CHECK(s.Close(fd) == 0);
+        CHECK_FALSE(InternetSessionActive());
+        s.Socket(kUdp);  // (left open: the end of the run closes it)
+    });
+    CHECK_FALSE(InternetSessionActive());
+    Run({}, [](Soc& s) {
+        s.Socket(kUdp);
+        CHECK_FALSE(InternetSessionActive());
     });
 }
 

@@ -159,6 +159,9 @@ public:
     /// The game's local wireless (its Gathering Hall over a room): 0 neither, 1 this console hosts the network (the
     /// game's "Create"), 2 it is a guest of one. The default: 0 (a host with no local wireless of its own).
     virtual int LocalWirelessRole() { return 0; }
+    /// Whether the game is online through its own Internet mode, maybe with real consoles: the port leaves the game's
+    /// own rules alone there (online.cpp). The default: no (a host with no Internet mode).
+    virtual bool InternetSession() { return false; }
     /// A port message to every console of the room (a Wi-Fi packet of a type no 3DS frame uses): what the network's
     /// host says its guests' games must use too (online.cpp's monster health). The default sends nothing.
     virtual void SendHostMessage(const std::vector<std::uint8_t>& data) { static_cast<void>(data); }

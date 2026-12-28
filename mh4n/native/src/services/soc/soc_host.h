@@ -60,7 +60,7 @@ public:
     u32 Poll(u32 linux_events);  // what is ready now
 
 private:
-    explicit Socket(std::intptr_t fd) : fd_(fd) {}
+    explicit Socket(std::intptr_t fd);
     static std::shared_ptr<Socket> Adopt(std::intptr_t fd, s32* error);
     std::intptr_t fd_;
 };

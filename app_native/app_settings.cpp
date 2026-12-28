@@ -350,3 +350,12 @@ bool app_heat_limit_store(int level) {
     out << (level == HEAT_HIGH ? "high" : level == HEAT_NONE ? "none" : "normal") << "\n";
     return static_cast<bool>(out);
 }
+
+void app_internet_args(std::vector<std::string>* args) {
+    if (!app_setting_bool("Network", "InternetPlay", false)) return;
+    args->push_back("--internet");
+    if (const std::string domain = app_setting("Network", "InternetDomain"); !domain.empty()) {
+        args->push_back("--internet-domain");
+        args->push_back("app.nintendowifi.net=" + domain);
+    }
+}

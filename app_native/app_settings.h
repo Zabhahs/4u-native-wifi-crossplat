@@ -23,11 +23,14 @@
 //               (the room's lines over the game), OnlineNoticeShown = 1 (the notice about playing online was let go),
 //               RecentLobby1..24 (the lobbies typed and saved, the last first: the Lobby row's list, as MHGU's
 //               RecentServer1..), OlderLobbyListed = 1 (the lobby typed in an older version went into that list, once,
-//               at this version's first start: settings_panel.cpp list_older_lobby)
+//               at this version's first start: settings_panel.cpp list_older_lobby),
+//               InternetPlay = on|off (the game's own Internet mode reaches a server: off as it comes; next start),
+//               InternetDomain (that server's domain, in place of Nintendo's; empty: none; next start)
 //
 // Any thread (one lock); the file is read the first time it is asked for, and again by app_settings_reload().
 #pragma once
 #include <string>
+#include <vector>
 
 // The folder of mh4u-app.ini (android_main.cpp: the external files folder, the one launch.txt is in). Without it, the
 // app's external files folder (SDL_GetAndroidExternalStoragePath). Reads the file.
@@ -41,6 +44,9 @@ std::string app_setting(const char* section, const char* key, const std::string&
 int app_setting_int(const char* section, const char* key, int fallback);
 // on / 1 / true / yes / shown -> true; off / 0 / false / no / hidden -> false; anything else: `fallback`.
 bool app_setting_bool(const char* section, const char* key, bool fallback);
+
+// Internet play: the runtime's options for [Network] InternetPlay and InternetDomain (nothing while it is off).
+void app_internet_args(std::vector<std::string>* args);
 
 // Sets a value in memory (app_settings_save writes it): under its section, where it was, else at the section's end.
 void app_setting_set(const char* section, const char* key, const std::string& value);

@@ -274,8 +274,19 @@ u32 TopArea(RCtx* ctx) {
     return HeapPointer(top) ? UsaAddress(rd32(ctx, top)) : 0;
 }
 
+/// Online through the game's Internet mode: the other hunters may be real consoles, so the game's own health and quests.
+bool Internet() {
+    return st.platform != nullptr && st.platform->InternetSession();
+}
+
+bool CaravanInHall() {
+    return st.village_in_hub && !Internet();
+}
+
 /// The settings that apply now: the hall's host's while this console is its guest, else this console's own.
 const Settings& Effective() {
+    static const Settings game{{1.0f, 1.0f, 1.0f, 1.0f}, 1.0f};
+    if (Internet()) return game;
     return st.have_host ? st.host : st.own;
 }
 
@@ -466,7 +477,7 @@ void VillageStep(RCtx* ctx) {
         return;
     }
     const u32 table = rd32(ctx, holder + HOLDER_TABLE), count = rd32(ctx, holder + HOLDER_COUNT);
-    if (st.village_in_hub && table == HALL_TABLE && count > 0) {
+    if (CaravanInHall() && table == HALL_TABLE && count > 0) {
         if (ArchiveReady(ctx) || ++st.archive_wait > 900) {
             if (st.archive_wait > 900) Log("Caravan quests in the hall: the Caravan's quest archive didn't load in 15 s");
             LoadCombined(ctx, holder);
@@ -484,8 +495,9 @@ void VillageStep(RCtx* ctx) {
                 st.combined_wait = 0;
                 ShowView(ctx, holder, st.view_caravan);
             }
-        } else if (!st.village_in_hub) {
-            // (turned off in the hall: the categories of the hall's quests; the list stays as it is until the town goes)
+        } else if (!CaravanInHall()) {
+            // (turned off in the hall, or gone online: the categories of the hall's quests; the list stays as it is until
+            // the town goes)
             if (st.view_caravan) ShowView(ctx, holder, false);
         } else if (st.view_asked >= 0 && (st.view_asked == 1) != st.view_caravan) {
             ShowView(ctx, holder, st.view_asked == 1);
@@ -964,7 +976,7 @@ void PadStep(RCtx* ctx, u32 held) {
     const bool cards = menu == 1 && HeapPointer(lobby) && rd8(ctx, lobby + LOBBY_PAGE) == 0 &&
                        rd8(ctx, lobby + LOBBY_PAGE + 1) == 20;
     const u32 holder = rd32(ctx, QUEST_HOLDER);
-    if (st.village_in_hub && cards && HeapPointer(holder) && holder == st.combined_holder && st.combined_wait == 0 &&
+    if (CaravanInHall() && cards && HeapPointer(holder) && holder == st.combined_holder && st.combined_wait == 0 &&
         HallTown(ctx) && rd32(ctx, holder + HOLDER_TABLE) == CARAVAN_TABLE) {
         ShowView(ctx, holder, !st.view_caravan);
     }
