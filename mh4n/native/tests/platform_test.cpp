@@ -26,8 +26,10 @@ TEST_CASE("platform_test needs recomp.h and the port's hooks.h (the repository a
 #include <vector>
 
 #include "hooks.h"
+#include "online.h"
 #include "../src/common/utf8.h"
 #include "mh4n/clock.h"
+#include "mh4n/internet_session.h"
 #include "mh4n/log.h"
 #include "mh4n/memory.h"
 #include "mh4n/options.h"
@@ -1062,6 +1064,26 @@ TEST_CASE("platform: widescreen = match without a window size is off, and says s
     Port::Hooks::SetWindowSize(0, 0);
     HookRun run({"--user", dir.Path()});
     CHECK(run.f.Logged("widescreen: match, but no landscape window size was passed; off"));
+}
+
+TEST_CASE("platform: an internet session plays with the game's own monster health") {
+    TempDir dir;
+    dir.WriteText("mh4u.ini", "monster_hp_1 = 2\n");
+    HookRun run({"--user", dir.Path()});
+    // the game's difficulty table (online.cpp DIFFICULTY), one row long: health and attack 1.0, then zeros
+    constexpr u32 kTable = kDataBelowBase + 0x1000, kOne = 0x3f800000, kTwo = 0x40000000;
+    wr32(&run.ctx, 0x00f3c960, kTable);
+    wr32(&run.ctx, kTable, kOne);
+    wr32(&run.ctx, kTable + 4, kOne);
+    const auto health_of_quest = [&] {
+        Port::Online::QuestStarting(&run.ctx, 10001);  // (a hall's quest)
+        return rd32(&run.ctx, kTable);
+    };
+    CHECK(health_of_quest() == kTwo);
+    ++internet_sockets;
+    CHECK(health_of_quest() == kOne);
+    --internet_sockets;
+    CHECK(health_of_quest() == kTwo);
 }
 
 #endif  // recomp.h and hooks.h around native/

@@ -74,6 +74,7 @@
 #include "verify_files.h"
 #include "input_live/live_input.h"
 #include "mh4n/host_thread_name.h"
+#include "mh4n/internet_session.h"
 #include "mh4n/options.h"
 #include "mh4n/present.h"
 #include "mh4n/registry.h"
@@ -1367,6 +1368,7 @@ int main(int argc, char* argv[]) {
         if (scale_times > 1 && !ReadKeyValues(user + "/mh4u.ini").count("dither")) SetEnv("MH4U_DITHER", "0");
         args.push_back("--render-thread");
         args.push_back(render_thread);
+        app_internet_args(&args);
         {
             std::istringstream extra(Env("MH4U_ARGS"));
             std::string a;
@@ -1563,7 +1565,8 @@ int main(int argc, char* argv[]) {
         // the settings open while playing alone: the game waits ([Interface] PauseInMenu, as Android's)
         if (auto* rt = g_runtime.load()) {
             const auto room = mh4n::rooms::GetStatus().state;
-            const bool alone = room != mh4n::rooms::State::Joined && room != mh4n::rooms::State::Moderator;
+            const bool alone = room != mh4n::rooms::State::Joined && room != mh4n::rooms::State::Moderator &&
+                               !mh4n::InternetSessionActive();
             static unsigned read_version = ~0u;
             static bool pause_in_menu = true;
             if (read_version != app_settings_version()) {
@@ -1994,8 +1997,10 @@ int main(int argc, char* argv[]) {
                 quitting = true;
                 break;
             case SDL_EVENT_WINDOW_MINIMIZED:
-                // the game stops where it is while the window is minimized ([Interface] PauseInBackground, as Android's)
-                if (auto* rt = g_runtime.load(); rt != nullptr && app_setting_bool("Interface", "PauseInBackground", true)) {
+                // the game stops where it is while the window is minimized ([Interface] PauseInBackground, as Android's:
+                // never in Internet play)
+                if (auto* rt = g_runtime.load(); rt != nullptr && app_setting_bool("Interface", "PauseInBackground", true) &&
+                    !mh4n::InternetSessionActive()) {
                     rt->Clock().Pause();
                     paused_minimized = true;
                     Logf("the window is minimized: the game waits");

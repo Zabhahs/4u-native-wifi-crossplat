@@ -777,6 +777,51 @@ Join the room before going to the Gathering Hall. The room's chat is the **Room*
 **×** beside one takes it out. The first time you play online a notice says which server the app connects to: like any
 server on the internet, it sees your IP address.
 
+### Internet play with 3DS consoles (experimental)
+
+The rooms and hubs above carry the game's Local Play, which a real 3DS can't join. This is the game's other way, the
+Gathering Hall's own Internet mode: with a server that stands in for Nintendo's closed one, the hunters there can be real
+consoles. **Nobody has hunted this way with the port yet**: see what is untested, below.
+
+**The risk.** The server's operator decides who plays. Pretendo's FAQ says it doesn't support recompiled games and may act
+against them as unofficial clients, and it bans accounts and consoles: there you play at your own risk, and a ban could
+reach your real 3DS. Ask the operator first, or use a server of your own group.
+
+What you need, all from **your own** 3DS, in the folder `online` of the app's `user` folder (make it):
+`Android/data/com.mh4u.native/files/user/online` on Android (connect the phone to a PC if its file manager doesn't open
+`Android/data`), `user\online` beside `MH4U.exe` on PC.
+
+- `LocalFriendCodeSeed_B` and `SecureInfo_A`, as dumped from the console (`nand:/rw/sys`).
+- `account.ini`, a text file with these lines:
+
+  ```
+  nasc_url = https://nasc.example.com/ac
+  mac = 0123456789ab
+  pid = 1234567890
+  password = 16 characters
+  pid_hmac = 8 characters
+  ```
+
+  `nasc_url` is the server's login address (Pretendo's is `https://nasc.pretendo.cc/ac`), `mac` the console's Wi-Fi
+  address, and the other three the console's account on that server, which its friends list keeps. The app can't read them
+  from a console's backup nor make an account.
+
+These files are your console's keys. **Never share them** or send them with a log or a bug report (the app writes none of
+it in `log.txt`), and never play on the 3DS and here at the same time with the same ones.
+
+1. Gear, **Multiplayer**: turn on **Internet play (3DS consoles)** (off as it comes). The line under it says whether a
+   valid identity was found, or what is missing.
+2. **Server domain:** the name the server uses in place of `app.nintendowifi.net` (Pretendo's is `app.pretendo.cc`).
+3. **Save and restart**. In the game, go to the **Gathering Hall** and choose Internet.
+
+While you are online the game never waits (with the settings open, or with the app in the background), and **Monster health**
+and **Caravan quests in the Gathering Hall** are off: the other consoles play by the game's own rules. Turn your cheats off
+yourself. Your settings come back when you leave.
+
+**Untested:** all of it against a real server and real consoles. A server may also ask for a certificate the app
+doesn't send, and mobile data and some home connections may not let the hunters reach each other. Everyone should have the
+1.3.0 update and the same region of the game.
+
 ### Monster health, Caravan quests and small monsters
 
 Three options of MHGU for Android, under the gear, **Multiplayer**:

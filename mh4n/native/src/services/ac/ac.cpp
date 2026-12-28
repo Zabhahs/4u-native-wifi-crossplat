@@ -54,14 +54,14 @@ public:
         Register(0x0007, "CancelConnectAsync", &Ac::CancelConnectAsync);
         Register(0x0008, "CloseAsync", &Ac::CloseAsync);
         Register(0x0009, "GetCloseResult", &Ac::GetCloseResult);
-        Register(0x000A, "GetLastErrorCode");
+        Register(0x000A, "GetLastErrorCode", &Ac::GetLastErrorCode);
         Register(0x000C, "GetStatus", &Ac::GetStatus);
         Register(0x000D, "GetWifiStatus", &Ac::GetWifiStatus);
         Register(0x000E, "GetCurrentAPInfo");
         Register(0x0010, "GetCurrentNZoneInfo");
-        Register(0x0011, "GetNZoneApNumService");
+        Register(0x0011, "GetNZoneApNumService", &Ac::GetNZoneApNumService);
         Register(0x001D, "ScanAPs");
-        Register(0x0024, "AddDenyApType");
+        Register(0x0024, "AddDenyApType", &Ac::AddDenyApType);
         Register(0x0027, "GetInfraPriority", &Ac::GetInfraPriority);
         Register(0x002D, "SetRequestEulaVersion", &Ac::SetRequestEulaVersion);
         Register(0x002F, "GetNZoneBeaconNotFoundEvent", &Ac::GetNZoneBeaconNotFoundEvent);
@@ -131,6 +131,29 @@ private:
         SkipPid(request);
         Success(request);
         MH4N_LOG(Warning, kLog, "(STUBBED) called");
+    }
+
+    // Outputs: 1: result, 2: the code (0: the connection never fails). Not in Azahar.
+    void GetLastErrorCode(Request& request) {
+        Reply& reply = request.MakeReply(2, 0);
+        reply.Push(kResultSuccess);
+        reply.Push<u32>(0);
+    }
+
+    // Outputs: 1: result, 2: the Nintendo Zone access point (0: none). Not in Azahar.
+    void GetNZoneApNumService(Request& request) {
+        Reply& reply = request.MakeReply(2, 0);
+        reply.Push(kResultSuccess);
+        reply.Push<u32>(0);
+    }
+
+    // Inputs: 1: the type, 2-3: the config buffer, which is returned. Not in Azahar.
+    void AddDenyApType(Request& request) {
+        request.Pop<u32>();
+        const StaticBuffer* config = request.PopStaticBuffer();
+        Reply& reply = request.MakeReply(1, 2);
+        reply.Push(kResultSuccess);
+        reply.PushStaticBuffer(config != nullptr ? config->data : std::vector<u8>(), 0);
     }
 
     void GetStatus(Request& request) {

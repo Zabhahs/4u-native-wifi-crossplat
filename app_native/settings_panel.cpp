@@ -83,6 +83,7 @@
 #ifndef __ANDROID__
 #include "pc_input.h"  // (the PC's list of the controls: pc/pc_input.cpp)
 #endif
+#include "services/frd/nasc.h"
 #include "settings_locale.h"
 #include "shared_screens.h"
 #include "touch.h"
@@ -304,6 +305,9 @@ struct Draft {
     int play_with = PLAY_BOTH;
     std::string hub_server, hub_name, hub_tags, hub_password;
     int hub_slots = 4;
+    // Internet play (app_settings.h app_internet_args; next start): the game's own Internet mode, and its server's domain
+    bool internet = false;
+    std::string internet_domain;
     // the GPU driver for the next start (gpu_driver.h): its folder; empty: the system's
     std::string driver;
     // the Mods tab: the mods in load order, each on or off (load/mods/load_order.txt, content.h); the Cheats tab: each
@@ -1076,6 +1080,8 @@ Draft load() {
     d.hub_tags = app_setting("Network", "HubTags");
     d.hub_password = app_setting("Network", "HubPassword");
     d.hub_slots = std::clamp(app_setting_int("Network", "HubSlots", 4), 2, 4);
+    d.internet = app_setting_bool("Network", "InternetPlay", false);
+    d.internet_domain = app_setting("Network", "InternetDomain");
     gpu_driver_reload();
     d.driver = gpu_driver_status().chosen;
     g_mod_info = content_mods();
@@ -1127,12 +1133,15 @@ void set_network(const Draft& d) {
     app_setting_set("Network", "HubTags", d.hub_tags);
     app_setting_set("Network", "HubPassword", d.hub_password);
     app_setting_set_int("Network", "HubSlots", d.hub_slots);
+    app_setting_set("Network", "InternetPlay", d.internet ? "on" : "off");
+    app_setting_set("Network", "InternetDomain", d.internet_domain);
 }
 
 bool dirty() { return !(s.draft == s.saved); }
-// What needs the game to start again: the widescreen, the 3D resolution, the GPU driver, the mods
+// What needs the game to start again: the widescreen, the 3D resolution, the GPU driver, the mods, Internet play
 bool cold_differs(const Draft& a, const Draft& b) {
-    return a.widescreen != b.widescreen || a.scale != b.scale || a.driver != b.driver || a.mods != b.mods;
+    return a.widescreen != b.widescreen || a.scale != b.scale || a.driver != b.driver || a.mods != b.mods ||
+           a.internet != b.internet || a.internet_domain != b.internet_domain;
 }
 
 // The frame rate's cap to the screen's refresh rate (GameActivity.setFrameCap) and to the performance hints
@@ -2800,6 +2809,59 @@ void rows_multiplayer_48(std::vector<Row>& r) {
 }
 void reset_multiplayer_48() { s.draft.mods_warning = defaults().mods_warning; }
 MENU_ENTRY("multiplayer", 48, rows_multiplayer_48, reset_multiplayer_48);
+// Internet play: the game's own Internet mode, with real consoles (mh4n services/frd/nasc.h, services/soc)
+bool check_domain(const std::string& typed, std::string& error) {
+    const bool ok = typed.find('.') != std::string::npos && typed.front() != '.' && typed.back() != '.' &&
+                    typed.find(':') == std::string::npos;  // (the keyboard's filter leaves letters, digits, '.', '-' and ':')
+    if (!ok) error = en_es("That is not a domain: only a name, as app.example.com.", "Eso no es un dominio: solo un nombre, como app.example.com.");
+    return ok;
+}
+void rows_multiplayer_49(std::vector<Row>& r) {
+    Draft& c = s.draft;
+    const std::string folder = content_user_dir() + "/online";
+    add_bool(r, "net.internet", en_es("Internet play (3DS consoles)", "Juego por internet (consolas 3DS)"), &c.internet);
+    r.back().cold = true;
+    r.back().help = std::string(en_es(  // (longer than fmt takes)
+        "Experimental. The Gathering Hall's own Internet mode, to hunt with real 3DS consoles through a server you choose. It "
+        "needs your own console's identity, in the folder ",
+        "Experimental. El modo Internet propio del Gathering Hall, para cazar con consolas 3DS reales por un servidor que tú "
+        "eliges. Necesita la identidad de tu propia consola, en la carpeta ")) + folder + en_es(
+        ": the files LocalFriendCodeSeed_B and SecureInfo_A dumped from your 3DS, and account.ini, with your console's account "
+        "and the server's address (the README says how). They are your console's keys: never share them. The server's operator "
+        "may ban unofficial clients, and your console with them: Pretendo says it doesn't support recompiled games, so there "
+        "you play at your own risk. While you are online the game never waits, and the monsters' health and the Caravan quests "
+        "in the Hall are the game's own. Needs a restart.",
+        ": los archivos LocalFriendCodeSeed_B y SecureInfo_A extraídos de tu 3DS, y account.ini, con la cuenta de tu consola y "
+        "la dirección del servidor (el README dice cómo). Son las llaves de tu consola: nunca los compartas. Quien opera el "
+        "servidor puede vetar a los clientes no oficiales, y a tu consola con ellos: Pretendo dice que no da soporte a juegos "
+        "recompilados, así que ahí juegas bajo tu propio riesgo. Mientras estás en línea el juego nunca espera, y la vida de "
+        "los monstruos y las misiones de la Caravana en el Hall son las del juego. Necesita reiniciar.");
+    if (!c.internet) return;
+    add_text(r, "net.internetdomain", en_es("Server domain", "Dominio del servidor"), &c.internet_domain, KB_ADDRESS, 200, "InternetDomain",
+             c.internet_domain.empty() ? std::string(en_es("None", "Ninguno")) : c.internet_domain,
+             en_es("The name that stands for app.nintendowifi.net.", "El nombre que reemplaza a app.nintendowifi.net."), check_domain);
+    r.back().cold = true;
+    r.back().help = en_es("Where the server you chose answers for Nintendo's app.nintendowifi.net, as its operator says. Empty: the "
+                          "game asks for Nintendo's, which closed. Needs a restart.",
+                          "Dónde responde el servidor que elegiste en lugar del app.nintendowifi.net de Nintendo, según quien lo "
+                          "opera. Vacío: el juego busca el de Nintendo, que cerró. Necesita reiniciar.");
+    // shortcut: the reason is nasc.cpp's, in English in both languages, translate it when players ask about it
+    static std::string error;
+    static bool valid = false;
+    static Uint64 read_at = 0;
+    if (const Uint64 now = SDL_GetTicks(); read_at == 0 || now - read_at > 2000) {  // (the rows are made again at every frame)
+        read_at = now;
+        valid = mh4n::frd::LoadOnlineIdentity(folder, &error).has_value();
+    }
+    note(r, "net.identity", valid ? std::string(en_es("Your console's identity: found.", "La identidad de tu consola: encontrada."))
+                                  : fmt(en_es("Your console's identity: not valid (%s).", "La identidad de tu consola: no válida (%s)."), error.c_str()),
+         valid ? NET_GREEN : theme().warn);
+}
+void reset_multiplayer_49() {
+    const Draft d = defaults();
+    s.draft.internet = d.internet, s.draft.internet_domain = d.internet_domain;
+}
+MENU_ENTRY("multiplayer", 49, rows_multiplayer_49, reset_multiplayer_49);
 // (not in a hub: its room's address is this phone's loopback, of no use to anyone else; a hub is found in the hub list)
 MENU_ENTRY("multiplayer", 27, [](std::vector<Row>& r) { chat_share_room_row(r, rooms::GetStatus()); }, {},
            []() { return in_room_now() && !net_in_hub() && (!rooms::GetStatus().hosting || net_room_on_lan()); });
@@ -6035,10 +6097,10 @@ const Help HELP[] = {
     {"Language", "The language of this menu. Phone's: the one your phone uses.", "El idioma de este menú. Del teléfono: el que usa tu teléfono."},
     {"Theme", "The colours of this menu.", "Los colores de este menú."},
     {"MenuScale", "The size of this menu, 50 % to 200 %.", "El tamaño de este menú, de 50 % a 200 %."},
-    {"PauseInBackground", "The game stops while you are in another app, and goes on where it was when you come back. Off: it keeps running, as a hunt with others online needs; it uses battery meanwhile.",
-     "El juego se detiene mientras estás en otra app, y sigue donde estaba al volver. Apagado: sigue corriendo, como lo necesita una cacería en línea con otros; mientras tanto gasta batería."},
-    {"PauseInMenu", "The game waits while this menu is open, when you play alone. With others in a room it goes on.",
-     "El juego espera mientras este menú está abierto, cuando juegas solo. Con otros en una sala, sigue."},
+    {"PauseInBackground", "The game stops while you are in another app, and goes on where it was when you come back. Off: it keeps running, as a hunt with others online needs; it uses battery meanwhile. In Internet play it always keeps running.",
+     "El juego se detiene mientras estás en otra app, y sigue donde estaba al volver. Apagado: sigue corriendo, como lo necesita una cacería en línea con otros; mientras tanto gasta batería. En el juego por internet siempre sigue corriendo."},
+    {"PauseInMenu", "The game waits while this menu is open, when you play alone. With others in a room, or in Internet play, it goes on.",
+     "El juego espera mientras este menú está abierto, cuando juegas solo. Con otros en una sala, o en el juego por internet, sigue."},
     {"Updates", "At most once a day the app asks GitHub for the latest version (nothing else is sent) and tells you at the next start when there is a new one. It never downloads or installs anything without you.",
      "Como mucho una vez al día la app le pregunta a GitHub cuál es la última versión (no se envía nada más) y te avisa al abrir el juego cuando hay una nueva. Nunca descarga ni instala nada sin ti."},
     {"UpdatesNow", "Asks GitHub now for the latest version. With a new one: its size and what changed, and Update downloads it from this project's page, checks that it is the official one and installs it; your save, your settings and your game code stay. Only in the official app.",

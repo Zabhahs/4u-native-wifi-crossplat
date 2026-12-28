@@ -833,6 +833,52 @@ Entra a la sala antes de ir al Gathering Hall. El chat de la sala es el chat **S
 último primero (hasta 24), y la **×** a su lado lo quita. La primera vez que juegas en línea, un cartel dice a qué servidor
 se conecta la app: como cualquier servidor de internet, ve tu dirección IP.
 
+### Juego por internet con consolas 3DS (experimental)
+
+Las salas y los hubs de arriba llevan el juego local del juego, al que una 3DS real no puede entrar. Este es el otro camino
+del juego, el modo Internet propio del Gathering Hall: con un servidor que reemplaza al de Nintendo, que cerró, los
+cazadores ahí pueden ser consolas reales. **Nadie ha cazado así con el port todavía**: mira lo que falta probar, abajo.
+
+**El riesgo.** Quien opera el servidor decide quién juega. Las preguntas frecuentes de Pretendo dicen que no da soporte a
+juegos recompilados y que puede actuar contra ellos como clientes no oficiales, y veta cuentas y consolas: ahí juegas bajo
+tu propio riesgo, y un veto podría alcanzar a tu 3DS real. Pregúntale antes a quien lo opera, o usa un servidor de tu grupo.
+
+Lo que necesitas, todo de **tu propia** 3DS, en la carpeta `online` de la carpeta `user` de la app (créala):
+`Android/data/com.mh4u.native/files/user/online` en Android (conecta el teléfono a una PC si su explorador de archivos no abre
+`Android/data`), `user\online` junto a `MH4U.exe` en PC.
+
+- `LocalFriendCodeSeed_B` y `SecureInfo_A`, tal como se extraen de la consola (`nand:/rw/sys`).
+- `account.ini`, un archivo de texto con estas líneas:
+
+  ```
+  nasc_url = https://nasc.example.com/ac
+  mac = 0123456789ab
+  pid = 1234567890
+  password = 16 caracteres
+  pid_hmac = 8 caracteres
+  ```
+
+  `nasc_url` es la dirección de inicio de sesión del servidor (la de Pretendo es `https://nasc.pretendo.cc/ac`), `mac` la
+  dirección Wi-Fi de la consola, y los otros tres la cuenta de la consola en ese servidor, que guarda su lista de amigos. La
+  app no puede leerlos de una copia de la consola ni crear una cuenta.
+
+Estos archivos son las llaves de tu consola. **Nunca los compartas** ni los mandes con un registro o un reporte (la app no
+escribe nada de eso en `log.txt`), y nunca juegues en la 3DS y aquí al mismo tiempo con los mismos.
+
+1. Engranaje, **Multijugador**: activa **Juego por internet (consolas 3DS)** (desactivado como viene). La línea de abajo dice
+   si se encontró una identidad válida, o qué falta.
+2. **Dominio del servidor:** el nombre que usa el servidor en lugar de `app.nintendowifi.net` (el de Pretendo es
+   `app.pretendo.cc`).
+3. **Guardar y reiniciar**. En el juego, ve al **Gathering Hall** y elige Internet.
+
+Mientras estás en línea el juego nunca espera (con las opciones abiertas, o con la app en segundo plano), y **Vida de los
+monstruos** y **Misiones de la Caravana en el Gathering Hall** están desactivadas: las otras consolas siguen las reglas del
+juego. Los trucos desactívalos tú. Tus ajustes vuelven cuando sales.
+
+**Sin probar:** todo, contra un servidor real y con consolas reales. Además, un servidor puede pedir un certificado que la app
+no envía, y los datos móviles y algunas conexiones de casa pueden no dejar que los cazadores se alcancen entre sí. Todos
+deberían tener la actualización 1.3.0 y la misma región del juego.
+
 ### Vida de los monstruos, misiones de la Caravana y monstruos chicos
 
 Tres opciones del MHGU para Android, en el engranaje, **Multijugador**:

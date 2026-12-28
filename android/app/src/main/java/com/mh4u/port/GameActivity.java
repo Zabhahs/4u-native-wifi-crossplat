@@ -556,6 +556,11 @@ public class GameActivity extends SDLActivity {
     }
     private static android.net.wifi.WifiManager.MulticastLock lanLock;
 
+    /** The online login's HTTPS request (app_native/https_android.cpp, on a thread of its own): OnlinePost has the rest. */
+    public static byte[] onlinePost(String url, String headers, byte[] body) {
+        return OnlinePost.post(url, headers, body);
+    }
+
     /** Settings -> Build the game code: the on-phone builder, over the game (which starts again to load what it made). */
     public static void showBuilder() {
         SDLActivity activity = mSingleton;

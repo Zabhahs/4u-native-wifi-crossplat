@@ -2171,6 +2171,30 @@ TEST_CASE("ac:u reports the internet, wifi slot 1, and connects at once (conf_se
     CHECK(unknown[1] == kResultSuccess);
 }
 
+TEST_CASE("ac:u: no error, no Nintendo Zone, and AddDenyApType gives the configuration back") {
+    Fixture f;
+    TempDir dir;
+    std::vector<u32> error, zone, deny;
+    std::vector<u8> config;
+    const int status = BootWith(f, dir, {"--ms", "100"}, [&] {
+        Guest g(*f.runtime);
+        const Handle ac = g.Service("ac:u");
+        error = g.Request(ac, {ipc::MakeHeader(0x000A, 0, 0), 7, 7}, 3);
+        zone = g.Request(ac, {ipc::MakeHeader(0x0011, 1, 2), 7, ipc::CallingPidDesc(), 0}, 3);
+        g.PutBytes(g.Scratch(0x300), std::vector<u8>(0x200, 0x5A));
+        g.PutWords(g.Cmd() + 4 * static_cast<u32>(ipc::StaticBufferDescriptorWord(0)),
+                   {ipc::StaticBufferDesc(0x200, 0), g.Scratch(0x500)});
+        deny = g.Request(ac, {ipc::MakeHeader(0x0024, 1, 2), 1, ipc::StaticBufferDesc(0x200, 0), g.Scratch(0x300)}, 4);
+        config = g.GetBytes(g.Scratch(0x500), 0x200);
+        ExitProcess(*f.runtime);
+    });
+    CHECK(status == 0);
+    CHECK(error == std::vector<u32>{ipc::MakeHeader(0x000A, 2, 0), 0, 0});
+    CHECK(zone == std::vector<u32>{ipc::MakeHeader(0x0011, 2, 0), 0, 0});
+    CHECK(deny[0] == ipc::MakeHeader(0x0024, 1, 2));
+    CHECK(config == std::vector<u8>(0x200, 0x5A));
+}
+
 TEST_CASE("ac:u is shared by its sessions, and CreateDefaultConfig gives 0x200 zero bytes") {
     Fixture f;
     TempDir dir;

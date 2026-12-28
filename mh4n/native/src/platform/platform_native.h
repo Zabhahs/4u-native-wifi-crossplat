@@ -112,6 +112,7 @@ public:
     // The game's local wireless (mh4n/local_wireless.h) and the host's port messages (a room's Wi-Fi packets of type
     // kHostMessageType, the latest of each sender kept by the room's listener).
     int LocalWirelessRole() override;
+    bool InternetSession() override;  // (mh4n/internet_session.h)
     void SendHostMessage(const std::vector<std::uint8_t>& data) override;
     bool TakeHostMessage(std::vector<std::uint8_t>* data, std::uint32_t magic) override;
     void TakePortMessages(std::vector<std::pair<std::array<std::uint8_t, 6>, std::vector<std::uint8_t>>>* out) override;

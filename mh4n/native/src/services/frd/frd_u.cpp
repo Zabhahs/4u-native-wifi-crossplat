@@ -22,19 +22,39 @@
 // send them): GetMyScreenName (Azahar reads the user name from the cfg username block, owned by the
 // cfg service) and GetMyMii (Azahar builds its standard Mii and a CRC-16 around it).
 //
+// With --internet (soc_u.cpp's option) and the player's own identity in the user folder (nasc.h), the service logs
+// in for real: GetMyFriendKey and GetMyPassword answer the account's principal id and password, and
+// RequestGameAuthentication asks the account server (NASC) for the game's server and token on a host thread, then
+// signals the game's event, whatever the outcome; GetGameAuthenticationData gives it. The commands the game's code
+// has and Azahar does not answer get an explicit answer: nobody is a friend and nothing happened. Without an
+// identity the login is refused (event signalled, error answered) and the rest is as without --internet.
+// The layouts of these commands are libctru's (frd.h, frd.c), a public interface.
+// shortcut: no friends server session (friend list, presence, friends' halls), add its NEX client when playing with
+// friends only is wanted. The Login that the game sees is the account being there.
+//
 // Departures from Azahar: a structure whose size the game declares differently from the number of
 // keys is not asserted (Azahar's ASSERT aborts); the reply is built from the declared count.
 #include <algorithm>
+#include <atomic>
+#include <cstring>
+#include <ctime>
 #include <memory>
+#include <optional>
+#include <thread>
 #include <vector>
 
+#include "../../common/utf8.h"
+#include "mh4n/cfg.h"
 #include "mh4n/clock.h"
 #include "mh4n/ipc.h"
 #include "mh4n/kernel.h"
+#include "mh4n/loader.h"
 #include "mh4n/log.h"
 #include "mh4n/registry.h"
+#include "mh4n/runtime.h"
 #include "mh4n/scheduler.h"
 #include "mh4n/service.h"
+#include "nasc.h"
 
 namespace mh4n {
 
@@ -48,12 +68,71 @@ constexpr u32 kScrambledFriendCodeSize = 12;
 constexpr u32 kFriendCodeSize = 8;
 constexpr u32 kProfileSize = 8;
 constexpr int kLoginDelayMs = 500;
+constexpr u32 kFriendPresenceSize = 0x30;
+constexpr u32 kScreenNameSize = 22;
+constexpr u32 kNotificationEventSize = 0x18;
+constexpr u32 kApproachContextSize = 0x200;
+constexpr u32 kServiceLocatorDataSize = 0x198;
+constexpr u32 kModuleFrd = 49;
+constexpr u32 kErrorCodeBase = 20000;  // 002-xxxx, how the console shows a NASC code
+
+constexpr Result NascError(u32 nasc_result) {
+    return MakeResult(nasc_result, kModuleFrd, 11, 25);  // Internal, Status
+}
+
+// What the host thread of a login leaves for the scheduler thread. It holds no kernel object, so a run can end
+// while the account server is still being waited for.
+struct NascAnswer {
+    std::atomic<bool> done{false};
+    HttpsResponse response;
+};
 
 // The Module of Azahar: shared by every session.
 struct FrdState {
     bool logged_in = false;
     std::shared_ptr<Event> login_event;
+
+    // --internet
+    bool internet = false;
+    std::optional<frd::OnlineIdentity> identity;
+    u64 title_id = 0;
+    frd::GameAuthenticationData authentication;
+    std::shared_ptr<NascAnswer> pending;  // the newest RequestGameAuthentication's, until it is answered
+    std::shared_ptr<Event> pending_event;
+    Result last_response = kResultSuccess;
+    std::shared_ptr<Event> notification_event;  // never signalled: nothing happens to no friends
 };
+
+std::string DeviceTime() {
+    const std::time_t now = std::time(nullptr);
+    std::tm local{};
+#if defined(_WIN32)
+    localtime_s(&local, &now);
+#else
+    localtime_r(&now, &local);
+#endif
+    char text[16];
+    std::strftime(text, sizeof(text), "%y%m%d%H%M%S", &local);
+    return text;
+}
+
+void AwaitLogin(Kernel& kernel, std::shared_ptr<FrdState> state, std::shared_ptr<NascAnswer> answer) {
+    kernel.ScheduleAt(kernel.NowTicks() + NsToTicks(10000000), [&kernel, state, answer] {
+        if (state->pending != answer) return;  // a newer request took its place
+        if (!answer->done) return AwaitLogin(kernel, state, answer);
+        state->pending = nullptr;
+        state->authentication = frd::ParseLoginResponse(answer->response);
+        const u32 code = state->authentication.nasc_result;
+        state->last_response = code == 1 ? kResultSuccess : NascError(code);
+        if (code == 1) {
+            MH4N_LOG(Info, kLog, "the account server let the game in");
+        } else {
+            MH4N_LOG(Error, kLog, "the account server did not let the game in: NASC code {} (999: no usable answer), "
+                     "HTTP status {} (0: no connection)", code, answer->response.status);
+        }
+        if (const std::shared_ptr<Event> event = std::move(state->pending_event)) event->Signal();
+    });
+}
 
 class FrdU final : public Service {
 public:
@@ -112,6 +191,22 @@ public:
         Register(0x0033, "GetMyApproachContext");
         Register(0x0034, "AddFriendWithApproach");
         Register(0x0035, "DecryptApproachContext");
+        if (state_->internet) {
+            Register(0x0004, "Logout", &FrdU::Logout);
+            Register(0x0010, "GetMyPassword", &FrdU::GetMyPassword);
+            Register(0x0012, "GetFriendPresence", &FrdU::GetFriendPresence);
+            Register(0x0013, "GetFriendScreenName", &FrdU::GetFriendScreenName);
+            Register(0x001E, "UpdateGameMode", &FrdU::UpdateGameMode);
+            Register(0x0020, "AttachToEventNotification", &FrdU::AttachToEventNotification);
+            Register(0x0022, "GetEventNotification", &FrdU::GetEventNotification);
+            Register(0x0027, "ResultToErrorCode", &FrdU::ResultToErrorCode);
+            Register(0x0028, "RequestGameAuthentication", &FrdU::RequestGameAuthentication);
+            Register(0x0029, "GetGameAuthenticationData", &FrdU::GetGameAuthenticationData);
+            Register(0x002A, "RequestServiceLocator", &FrdU::RequestServiceLocator);
+            Register(0x002B, "GetServiceLocatorData", &FrdU::GetServiceLocatorData);
+            Register(0x0033, "GetMyApproachContext", &FrdU::GetMyApproachContext);
+            Register(0x0034, "AddFriendWithApproach", &FrdU::AddFriendWithApproach);
+        }
     }
 
 private:
@@ -142,6 +237,7 @@ private:
         Kernel& kernel = Context().GetKernel();
         kernel.ScheduleAt(kernel.NowTicks() + NsToTicks(kLoginDelayMs * 1000000ull), [state] {
             state->logged_in = true;
+            state->last_response = kResultSuccess;
             if (state->login_event) {
                 state->login_event->Signal();
             }
@@ -149,14 +245,15 @@ private:
         request.MakeReply(1, 0).Push(kResultSuccess);
     }
 
-    // Outputs: result, FriendKey (friend_id, unknown, friend_code): all zero.
+    // Outputs: result, FriendKey (friend_id, unknown, friend_code): all zero without an online identity.
     void GetMyFriendKey(Request& request) {
-        MH4N_LOG(Warning, kLog, "(STUBBED) called");
+        const u32 pid = state_->identity ? state_->identity->pid : 0;
+        if (pid == 0) MH4N_LOG(Warning, kLog, "(STUBBED) called");
         Reply& reply = request.MakeReply(5, 0);
         reply.Push(kResultSuccess);
-        for (u32 i = 0; i < kFriendKeySize / 4; ++i) {
-            reply.Push<u32>(0);
-        }
+        reply.Push<u32>(pid);
+        reply.Push<u32>(0);
+        reply.Push<u64>(pid != 0 ? frd::FriendCode(pid) : 0);
     }
 
     // Outputs: result, public mode 1, show game 1, show history 0.
@@ -267,8 +364,149 @@ private:
         request.MakeReply(1, 0).Push(kResultSuccess);
     }
 
+    // Outputs: the result of the last login or request (always success without --internet).
     void GetLastResponseResult(Request& request) {
-        MH4N_LOG(Warning, kLog, "(STUBBED) called");
+        request.MakeReply(1, 0).Push(state_->last_response);
+    }
+
+    // ---- with --internet only ----
+
+    static void ReplyStatic(Request& request, std::vector<u8> data) {
+        Reply& reply = request.MakeReply(1, 2);
+        reply.Push(kResultSuccess);
+        reply.PushStaticBuffer(std::move(data), 0);
+    }
+
+    void Logout(Request& request) {
+        state_->logged_in = false;
+        request.MakeReply(1, 0).Push(kResultSuccess);
+    }
+
+    // Inputs: the size of the buffer. Outputs: result; the password and its NUL as static buffer 0.
+    void GetMyPassword(Request& request) {
+        std::vector<u8> buffer = Zeros(request.Pop<u32>());
+        if (state_->identity) {
+            const std::string& password = state_->identity->password;
+            std::copy_n(password.begin(), std::min(password.size(), buffer.size()), buffer.begin());
+        }
+        ReplyStatic(request, std::move(buffer));
+    }
+
+    // Inputs: count, the friend keys. Outputs: result; count FriendPresence, zeros ("not found").
+    void GetFriendPresence(Request& request) {
+        ReplyStatic(request, Zeros(static_cast<u64>(kFriendPresenceSize) * request.Pop<u32>()));
+    }
+
+    // Inputs: two sizes, count, two flags, the friend keys. Outputs: result; count empty names.
+    void GetFriendScreenName(Request& request) {
+        request.Pop<u32>();
+        request.Pop<u32>();
+        ReplyStatic(request, Zeros(static_cast<u64>(kScreenNameSize) * request.Pop<u32>()));
+    }
+
+    void UpdateGameMode(Request& request) { request.MakeReply(1, 0).Push(kResultSuccess); }
+
+    void AttachToEventNotification(Request& request) {
+        state_->notification_event = request.PopObject<Event>();
+        request.MakeReply(1, 0).Push(kResultSuccess);
+    }
+
+    // Inputs: the capacity of the list. Outputs: result, unknown, 0 events; the list (zeros) as static buffer 0.
+    void GetEventNotification(Request& request) {
+        const u32 capacity = request.Pop<u32>();
+        Reply& reply = request.MakeReply(3, 2);
+        reply.Push(kResultSuccess);
+        reply.Push<u32>(0);
+        reply.Push<u32>(0);
+        reply.PushStaticBuffer(Zeros(static_cast<u64>(kNotificationEventSize) * capacity), 0);
+    }
+
+    // Inputs: a result. Outputs: result, the number the game shows for it (0 for another module's).
+    void ResultToErrorCode(Request& request) {
+        const Result result = request.Pop<u32>();
+        Reply& reply = request.MakeReply(2, 0);
+        reply.Push(kResultSuccess);
+        reply.Push<u32>(ResultModule(result) == kModuleFrd ? kErrorCodeBase + ResultDescription(result) : 0);
+    }
+
+    // Inputs: the game server id, the in-game name (12 UTF-16 units), the SDK version (major, minor), the calling
+    // PID, the event to signal when the account server has answered. Outputs: result (the request is accepted).
+    void RequestGameAuthentication(Request& request) {
+        frd::NascLogin login;
+        login.game_server_id = request.Pop<u32>();
+        for (int i = 0; i < 6; ++i) {
+            const u32 units = request.Pop<u32>();
+            login.in_game_name += static_cast<char16_t>(units);
+            login.in_game_name += static_cast<char16_t>(units >> 16);
+        }
+        login.in_game_name.resize(std::min(login.in_game_name.find(u'\0'), login.in_game_name.size()));
+        request.Pop<u32>();
+        request.Pop<u32>();
+        request.PopPid();
+        std::shared_ptr<Event> event = request.PopObject<Event>();
+        MH4N_LOG(Info, kLog, "called, game server id {:08X}", login.game_server_id);
+
+        // The request this one replaces ends now; if the game waits on the same event, that is this one's.
+        if (state_->pending_event && state_->pending_event != event) state_->pending_event->Signal();
+        state_->pending_event = std::move(event);
+        state_->authentication = {};
+        auto answer = std::make_shared<NascAnswer>();
+        const HttpsPost* post = Registry<HttpsPost>::Instance().Find("platform");
+        if (state_->identity && post != nullptr) {
+            login.title_id = state_->title_id;
+            login.device_name = cfg::GetUserName(Context());
+            login.device_time = DeviceTime();
+            login.region = cfg::GetRegion(Context());
+            login.language = cfg::GetSystemLanguage(Context());
+            std::thread([answer, post = *post, https = frd::MakeLoginRequest(*state_->identity, login)] {
+                answer->response = post(https);
+                answer->done = true;
+            }).detach();
+        } else {
+            MH4N_LOG(Error, kLog, "no online login: {}",
+                     state_->identity ? "this build has no HTTPS" : "there is no online identity");
+            answer->done = true;
+        }
+        state_->pending = answer;
+        AwaitLogin(Context().GetKernel(), state_, answer);
+        request.MakeReply(1, 0).Push(kResultSuccess);
+    }
+
+    // Outputs: result; the answer to the last RequestGameAuthentication as static buffer 0.
+    void GetGameAuthenticationData(Request& request) {
+        std::vector<u8> data(sizeof(state_->authentication));
+        std::memcpy(data.data(), &state_->authentication, data.size());
+        ReplyStatic(request, std::move(data));
+    }
+
+    // Inputs: the game server id, two texts (3 and 2 words), the SDK version, the calling PID, the event.
+    // shortcut: always refused, ask NASC (its action SVCLOC) when the game's DLC menu must work online.
+    void RequestServiceLocator(Request& request) {
+        for (int i = 0; i < 8; ++i) request.Pop<u32>();
+        request.PopPid();
+        Refuse(request);
+    }
+
+    // Outputs: result; ServiceLocatorData: the NASC result, then zeros, as static buffer 0.
+    void GetServiceLocatorData(Request& request) {
+        std::vector<u8> data = Zeros(kServiceLocatorDataSize);
+        std::memcpy(data.data(), &frd::kNascNoAnswer, sizeof(u32));
+        ReplyStatic(request, std::move(data));
+    }
+
+    void GetMyApproachContext(Request& request) { ReplyStatic(request, Zeros(kApproachContextSize)); }
+
+    // Inputs: a size, the event, two static buffers. A friend can't be added.
+    void AddFriendWithApproach(Request& request) {
+        request.Pop<u32>();
+        Refuse(request);
+    }
+
+    // Accepts a request and says at once, through its event and GetLastResponseResult, that it failed.
+    void Refuse(Request& request) {
+        const std::shared_ptr<Event> event = request.PopObject<Event>();
+        state_->last_response = NascError(frd::kNascNoAnswer);
+        if (event) event->Signal();
         request.MakeReply(1, 0).Push(kResultSuccess);
     }
 
@@ -285,6 +523,27 @@ private:
 MH4N_REGISTER(ServiceFactory, "frd:u",
               ServiceFactory([](ServiceContext& context) { return std::make_unique<FrdU>(context); },
                              8));
+
+// Before the game starts, so a wrong identity is told at once and not when the player goes online.
+void LoadIdentity(Runtime& rt) {
+    ServiceManager* manager = FindServiceManager(rt);
+    if (manager == nullptr || !rt.GetOptions().Has("--internet")) return;
+    const std::shared_ptr<FrdState> state = manager->Context().State<FrdState>("frd:u");
+    state->internet = true;
+    if (rt.GetLoader() != nullptr) state->title_id = rt.GetLoader()->Image().program_id;
+    std::string error = "there is no user folder";
+    if (!rt.UserFolder().empty()) {
+        state->identity = frd::LoadOnlineIdentity(
+            utf8::PathToUtf8(utf8::PathFromUtf8(rt.UserFolder()) / "online"), &error);
+    }
+    if (state->identity) {
+        MH4N_LOG(Info, kLog, "online play: the console's identity is loaded");
+    } else {
+        MH4N_LOG(Warning, kLog, "online play is off: {} (the folder \"online\" of the user folder)", error);
+    }
+}
+
+MH4N_REGISTER(BootStep, "services.ipc.frd", BootStep{Phase::Services, LoadIdentity});
 
 }  // namespace
 

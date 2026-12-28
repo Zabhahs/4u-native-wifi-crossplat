@@ -24,6 +24,7 @@
 #include "hooks.h"
 #include "mh4n/clock.h"
 #include "mh4n/cpu.h"
+#include "mh4n/internet_session.h"
 #include "mh4n/kernel.h"
 #include "mh4n/local_wireless.h"
 #include "mh4n/log.h"
@@ -464,6 +465,8 @@ int NativePlatform::LocalWirelessRole() {
         return 0;
     }
 }
+
+bool NativePlatform::InternetSession() { return InternetSessionActive(); }
 
 void NativePlatform::SendHostMessage(const std::vector<std::uint8_t>& data) {
     if (data.empty() || data.size() > kHostMessageMax || !rooms::Default().RoomMac()) return;

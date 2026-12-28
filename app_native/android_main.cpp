@@ -77,6 +77,7 @@
 #include "input_live/live_input.h"
 #include "mh4n/host.h"
 #include "mh4n/host_thread_name.h"
+#include "mh4n/internet_session.h"
 #include "mh4n/log.h"
 #include "mh4n/options.h"
 #include "mh4n/pacing_trace.h"
@@ -977,6 +978,7 @@ int main(int argc, char* argv[]) {
         }
         args.push_back("--render-thread");
         args.push_back(render_thread);
+        app_internet_args(&args);
         // PowerVR's shader compiler crashes building the ubershader (libusc.so, a GE8300): no background builds there, a
         // missing pipeline is built when it is first drawn (tested with --no-ubershader on a Mali: the same picture)
         // (its compiler also crashed building the saved list on a worker while the renderer built its own: so 0.1.6 to
@@ -1264,8 +1266,10 @@ int main(int argc, char* argv[]) {
                 break;
             case SDL_EVENT_DID_ENTER_BACKGROUND:
                 // the game stops where it is while the app is away (its clock stands still: no time is made up), unless
-                // the player wants it to go on ([Interface] PauseInBackground off: a hunt with others online)
-                if (auto* rt = g_runtime.load(); rt != nullptr && app_setting_bool("Interface", "PauseInBackground", true)) {
+                // the player wants it to go on ([Interface] PauseInBackground off: a hunt with others online), and never
+                // in Internet play: its server and the other consoles would drop a game that stands still
+                if (auto* rt = g_runtime.load(); rt != nullptr && app_setting_bool("Interface", "PauseInBackground", true) &&
+                    !mh4n::InternetSessionActive()) {
                     rt->Clock().Pause();
                     paused_in_background = true;
                 }
@@ -1325,10 +1329,11 @@ int main(int argc, char* argv[]) {
             running = false;
         }
         // the settings open while playing alone: the game waits, as on the console's HOME menu (gu-native #94, the same
-        // in MHGU for Android); in a room it goes on, as the others' games do
+        // in MHGU for Android); in a room or in Internet play it goes on, as the others' games do
         if (auto* rt = g_runtime.load()) {
             const auto room = mh4n::rooms::GetStatus().state;
-            const bool alone = room != mh4n::rooms::State::Joined && room != mh4n::rooms::State::Moderator;
+            const bool alone = room != mh4n::rooms::State::Joined && room != mh4n::rooms::State::Moderator &&
+                               !mh4n::InternetSessionActive();
             static unsigned read_version = ~0u;
             static bool pause_in_menu = true;
             if (read_version != app_settings_version()) {
